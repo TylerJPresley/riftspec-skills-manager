@@ -1112,19 +1112,44 @@ export function computeDiffSummary(installedDir, stagedFilesDir) {
   };
 }
 
-function defaultInstalledSkillsProvider(home) {
-  const layout = getLayout(home);
-  let lockSkills = {};
-  if (fs.existsSync(layout.lockPath)) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(layout.lockPath, 'utf8'));
-      if (parsed && typeof parsed.skills === 'object' && parsed.skills !== null) {
-        lockSkills = parsed.skills;
+function readLockSkillsReadOnly(lockPath) {
+  if (!fs.existsSync(lockPath)) return {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+    if (parsed && typeof parsed.skills === 'object' && parsed.skills !== null && !Array.isArray(parsed.skills)) {
+      return parsed.skills;
+    }
+  } catch {
+    // Unparseable lockfile treated as empty read-only
+  }
+  return {};
+}
+
+function hashSkillTreeForVerifyReadOnly(skillDirAbs) {
+  const actual = {};
+
+  function walk(curDir) {
+    for (const entry of fs.readdirSync(curDir)) {
+      const full = path.join(curDir, entry);
+      const st = fs.lstatSync(full);
+      const rel = toPosix(path.relative(skillDirAbs, full));
+      if (st.isSymbolicLink()) {
+        actual[rel] = `symlink:${fs.readlinkSync(full)}`;
+      } else if (st.isDirectory()) {
+        walk(full);
+      } else if (st.isFile()) {
+        actual[rel] = sha256Buffer(fs.readFileSync(full));
       }
-    } catch {
-      lockSkills = {};
     }
   }
+
+  walk(skillDirAbs);
+  return actual;
+}
+
+function defaultInstalledSkillsProvider(home) {
+  const layout = getLayout(home);
+  const lockSkills = readLockSkillsReadOnly(layout.lockPath);
 
   const results = [];
   if (!fs.existsSync(layout.skillsDir)) return results;
@@ -1520,6 +1545,139 @@ export function readStagedPackage(home, name) {
     ...stageJson,
     filesDir,
     stageJsonPath,
+    packageFiles,
+  };
+}
+
+export function inspectInstalledSkill(home, name, { installedSkillsProvider = null } = {}) {
+  validateSkillName(name);
+  const layout = getLayout(home);
+  const skillDir = path.join(layout.skillsDir, name);
+  if (!isInsideRoot(layout.skillsDir, skillDir)) {
+    throw new RsmError('INVALID_SKILL_NAME', `Skill path escapes skills directory: ${name}`, 2);
+  }
+
+  let st;
+  try {
+    st = fs.lstatSync(skillDir);
+  } catch {
+    throw new RsmError('SKILL_NOT_FOUND', `Installed skill '${name}' not found under ${layout.skillsDir}`, 1);
+  }
+  if (st.isSymbolicLink()) {
+    throw new RsmError(
+      'SYMLINK_REJECTED',
+      `Installed skill path '${name}' is a symlink and cannot be inspected safely`,
+      1
+    );
+  }
+  if (!st.isDirectory()) {
+    throw new RsmError(
+      'SKILL_NOT_FOUND',
+      `Installed skill '${name}' is not a directory under ${layout.skillsDir}`,
+      1
+    );
+  }
+
+  const { digest: treeDigest, files } = computeTreeDigest(skillDir);
+  const staticScan = scanPackage(skillDir);
+
+  const bufMap = collectRegularFileBuffers(skillDir);
+  const sortedRels = [...bufMap.keys()].sort(comparePosix);
+  const packageFiles = sortedRels.map((relPath) => {
+    const { buf, sha256 } = bufMap.get(relPath);
+    const binary = isBinaryBuffer(buf);
+    return {
+      relPath,
+      sha256,
+      content: binary ? null : buf.toString('utf8'),
+      isBinary: binary,
+      byteLength: buf.length,
+    };
+  });
+
+  let frontmatterName = null;
+  let description = '';
+  const skillMdPath = path.join(skillDir, 'SKILL.md');
+  try {
+    const mdStat = fs.lstatSync(skillMdPath);
+    if (mdStat.isFile()) {
+      const fm = parseSkillFrontmatter(fs.readFileSync(skillMdPath, 'utf8'));
+      if (fm) {
+        frontmatterName = fm.name || null;
+        description = fm.description;
+      }
+    }
+  } catch {
+    // Missing or unreadable SKILL.md — keep defaults
+  }
+
+  const lockSkills = readLockSkillsReadOnly(layout.lockPath);
+  const lockEntry = Object.prototype.hasOwnProperty.call(lockSkills, name)
+    ? lockSkills[name]
+    : null;
+  const tracked = Boolean(lockEntry);
+
+  let verified = false;
+  let verifyStatus = 'UNTRACKED';
+  if (tracked) {
+    const expected =
+      lockEntry.files && typeof lockEntry.files === 'object' && !Array.isArray(lockEntry.files)
+        ? lockEntry.files
+        : {};
+    const expectedKeys = Object.keys(expected).sort(comparePosix);
+    const actual = hashSkillTreeForVerifyReadOnly(skillDir);
+    const actualKeys = Object.keys(actual).sort(comparePosix);
+    let matches = expectedKeys.length === actualKeys.length;
+    if (matches) {
+      for (let i = 0; i < expectedKeys.length; i += 1) {
+        const k = expectedKeys[i];
+        if (actualKeys[i] !== k || actual[k] !== expected[k]) {
+          matches = false;
+          break;
+        }
+      }
+    }
+    verified = matches;
+    verifyStatus = matches ? 'OK' : 'DRIFT';
+  }
+
+  const digest =
+    tracked && verified && typeof lockEntry.commit === 'string' && GIT_SHA_RE.test(lockEntry.commit)
+      ? lockEntry.commit
+      : treeDigest;
+  const source = lockEntry?.source ?? skillDir;
+  const sourceType = lockEntry?.sourceType ?? 'unmanaged';
+  const subpath = lockEntry?.subpath ?? '.';
+  const pinnedCommit = lockEntry?.commit ?? null;
+
+  const installedSkills =
+    typeof installedSkillsProvider === 'function'
+      ? installedSkillsProvider(layout.home)
+      : defaultInstalledSkillsProvider(layout.home);
+  const peers = installedSkills.filter((inst) => inst.name !== name);
+  const triggerCollisions = analyzeTriggerCollisions(
+    { name, description, source, subpath },
+    peers
+  );
+
+  return {
+    name,
+    frontmatterName,
+    description,
+    origin: 'installed',
+    source,
+    sourceType,
+    subpath,
+    tracked,
+    verified,
+    verifyStatus,
+    digest,
+    treeDigest,
+    pinnedCommit,
+    fileCount: Object.keys(files).length,
+    files,
+    staticScan,
+    triggerCollisions,
     packageFiles,
   };
 }

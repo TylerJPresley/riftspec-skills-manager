@@ -13,7 +13,7 @@ import {
   validateDigest,
   validateSkillName,
 } from './paths.mjs';
-import { readStagedPackage } from './intake.mjs';
+import { inspectInstalledSkill, readStagedPackage } from './intake.mjs';
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 const DEFAULT_HTTP_PROBE_TIMEOUT_MS = 3_000;
@@ -424,6 +424,7 @@ export function buildBlindBrief(stagedPkg, files = []) {
     `- Skill: ${stagedPkg.name}`,
     `- Digest: ${stagedPkg.digest}`,
     `- Source: ${stagedPkg.source ?? 'unknown'}`,
+    `- Origin: ${stagedPkg.origin ?? 'staged'}`,
     `- Subpath: ${stagedPkg.subpath ?? '.'}`,
     `- Description: ${stagedPkg.description ?? ''}`,
     '',
@@ -811,11 +812,14 @@ function formatAuditMarkdown({
       ? staticFindings.map((f) => `- [${f.severity}] ${f.ruleId} (${f.file}:${f.line}): ${f.excerpt}`)
       : ['- None'];
 
+  const origin = staged.origin ?? 'staged';
+
   return [
     '---',
     `skill: ${staged.name}`,
     `digest: ${staged.digest}`,
     `source: ${staged.source}`,
+    `origin: ${origin}`,
     `verdict: ${verdict}`,
     `modelVerdict: ${modelVerdict}`,
     `runner: ${runner}`,
@@ -860,6 +864,7 @@ function writeCanonicalAudit(home, { staged, verdict, modelVerdict, runner, isol
     skill: staged.name,
     digest: staged.digest,
     source: staged.source,
+    origin: staged.origin ?? 'staged',
     verdict,
     modelVerdict,
     runner,
@@ -912,18 +917,17 @@ export async function vetStandalone(
   };
 }
 
-export function recordAudit(
-  home,
-  name,
-  { filePath = null, content = null, runner = 'agent-subagent', isolationLevel = 'agent-subagent' } = {}
-) {
-  validateSkillName(name);
+function assertAuditSubmissionInput({ filePath = null, content = null } = {}) {
   const hasFile = typeof filePath === 'string' && filePath.length > 0;
   const hasContent = typeof content === 'string';
   if ((hasFile && hasContent) || (!hasFile && !hasContent)) {
     throw new RsmError('INVALID_AUDIT_INPUT', 'Provide exactly one of filePath or content', 2);
   }
+  return { hasFile, hasContent };
+}
 
+function readAndValidateAuditSubmission(pkg, { filePath = null, content = null } = {}) {
+  const { hasFile } = assertAuditSubmissionInput({ filePath, content });
   let rawText;
   if (hasFile) {
     try {
@@ -940,25 +944,20 @@ export function recordAudit(
     rawText = content;
   }
 
-  const staged = readStagedPackage(home, name);
-  if (!staged) {
-    throw new RsmError('NOT_STAGED', `Skill '${name}' is not staged in quarantine`, 1);
-  }
-
   // Strip incoming YAML frontmatter after validating any skill/digest fields
   const { frontmatter, body } = parseSimpleFrontmatter(rawText);
   if (frontmatter) {
-    if (frontmatter.skill && frontmatter.skill !== staged.name) {
+    if (frontmatter.skill && frontmatter.skill !== pkg.name) {
       throw new RsmError(
         'AUDIT_MISMATCH',
-        `Submitted audit skill '${frontmatter.skill}' does not match staged skill '${staged.name}'`,
+        `Submitted audit skill '${frontmatter.skill}' does not match skill '${pkg.name}'`,
         1
       );
     }
-    if (frontmatter.digest && frontmatter.digest !== staged.digest) {
+    if (frontmatter.digest && frontmatter.digest !== pkg.digest) {
       throw new RsmError(
         'AUDIT_MISMATCH',
-        `Submitted audit digest '${frontmatter.digest}' does not match staged digest '${staged.digest}'`,
+        `Submitted audit digest '${frontmatter.digest}' does not match digest '${pkg.digest}'`,
         1
       );
     }
@@ -967,25 +966,46 @@ export function recordAudit(
   // Also validate any explicit Skill: / Digest: metadata lines in the body
   for (const line of body.split(/\r?\n/)) {
     const skillLine = /^Skill:\s*(\S+)\s*$/i.exec(line);
-    if (skillLine && skillLine[1] !== staged.name) {
+    if (skillLine && skillLine[1] !== pkg.name) {
       throw new RsmError(
         'AUDIT_MISMATCH',
-        `Submitted audit body Skill '${skillLine[1]}' does not match staged skill '${staged.name}'`,
+        `Submitted audit body Skill '${skillLine[1]}' does not match skill '${pkg.name}'`,
         1
       );
     }
     const digestLine = /^Digest:\s*(\S+)\s*$/i.exec(line);
-    if (digestLine && digestLine[1] !== staged.digest) {
+    if (digestLine && digestLine[1] !== pkg.digest) {
       throw new RsmError(
         'AUDIT_MISMATCH',
-        `Submitted audit body Digest '${digestLine[1]}' does not match staged digest '${staged.digest}'`,
+        `Submitted audit body Digest '${digestLine[1]}' does not match digest '${pkg.digest}'`,
         1
       );
     }
   }
 
   const modelVerdict = parseVerdict(body);
-  const verdict = enforceStaticBlockFloor(modelVerdict, staged.staticScan?.blockCount ?? 0);
+  const verdict = enforceStaticBlockFloor(modelVerdict, pkg.staticScan?.blockCount ?? 0);
+
+  return { body, modelVerdict, verdict };
+}
+
+export function recordAudit(
+  home,
+  name,
+  { filePath = null, content = null, runner = 'agent-subagent', isolationLevel = 'agent-subagent' } = {}
+) {
+  validateSkillName(name);
+  assertAuditSubmissionInput({ filePath, content });
+
+  const staged = readStagedPackage(home, name);
+  if (!staged) {
+    throw new RsmError('NOT_STAGED', `Skill '${name}' is not staged in quarantine`, 1);
+  }
+
+  const { body, modelVerdict, verdict } = readAndValidateAuditSubmission(staged, {
+    filePath,
+    content,
+  });
 
   const saved = writeCanonicalAudit(home, {
     staged,
@@ -998,6 +1018,152 @@ export function recordAudit(
 
   return {
     ...saved,
+    warning: null,
+  };
+}
+
+export function deriveStaticVerdict(staticScan, triggerCollisions = []) {
+  if ((staticScan?.blockCount ?? 0) > 0) return 'BLOCK';
+  if ((staticScan?.warnCount ?? 0) > 0 || (Array.isArray(triggerCollisions) && triggerCollisions.length > 0)) {
+    return 'WARN';
+  }
+  return 'PASS';
+}
+
+export function auditInstalledStatic(home, name, { installedSkillsProvider = null } = {}) {
+  const snapshot = inspectInstalledSkill(home, name, { installedSkillsProvider });
+  return {
+    skill: snapshot.name,
+    digest: snapshot.digest,
+    treeDigest: snapshot.treeDigest,
+    source: snapshot.source,
+    sourceType: snapshot.sourceType,
+    subpath: snapshot.subpath,
+    origin: 'installed',
+    mode: 'static-only',
+    staticOnly: true,
+    tracked: snapshot.tracked,
+    verified: snapshot.verified,
+    verifyStatus: snapshot.verifyStatus,
+    verdict: deriveStaticVerdict(snapshot.staticScan, snapshot.triggerCollisions),
+    modelVerdict: null,
+    runner: null,
+    isolationLevel: null,
+    timestamp: new Date().toISOString(),
+    staticBlockCount: snapshot.staticScan.blockCount,
+    staticWarnCount: snapshot.staticScan.warnCount,
+    staticScan: snapshot.staticScan,
+    triggerCollisions: snapshot.triggerCollisions,
+    auditFile: null,
+    auditPath: null,
+    warning: null,
+  };
+}
+
+export function printInstalledBrief(home, name, { installedSkillsProvider = null } = {}) {
+  const snapshot = inspectInstalledSkill(home, name, { installedSkillsProvider });
+  const briefObj = buildBlindBrief(snapshot, snapshot.packageFiles);
+  return {
+    ...briefObj,
+    origin: 'installed',
+    tracked: snapshot.tracked,
+    verified: snapshot.verified,
+    verifyStatus: snapshot.verifyStatus,
+    treeDigest: snapshot.treeDigest,
+  };
+}
+
+export async function auditInstalledStandalone(
+  home,
+  name,
+  {
+    runner = null,
+    timeoutMs = null,
+    env = process.env,
+    pathEnv = null,
+    installedSkillsProvider = null,
+  } = {}
+) {
+  const snapshot = inspectInstalledSkill(home, name, { installedSkillsProvider });
+  const config = loadConfig(home);
+  const spec = resolveRunnerSpec(config, runner);
+  const effectiveTimeoutMs = timeoutMs ?? config?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const briefObj = buildBlindBrief(snapshot, snapshot.packageFiles);
+
+  const runRes =
+    spec.mode === 'http'
+      ? await invokeHttpRunner(spec.http, briefObj.brief, { timeoutMs: effectiveTimeoutMs, env })
+      : invokeCliRunner(spec.cli, briefObj.brief, { timeoutMs: effectiveTimeoutMs, env, pathEnv });
+
+  const modelVerdict = parseVerdict(runRes.output);
+  const verdict = enforceStaticBlockFloor(modelVerdict, snapshot.staticScan?.blockCount ?? 0);
+
+  const saved = writeCanonicalAudit(home, {
+    staged: snapshot,
+    verdict,
+    modelVerdict,
+    runner: runRes.runner,
+    isolationLevel: runRes.isolationLevel,
+    reportBody: runRes.output,
+  });
+
+  return {
+    ...saved,
+    treeDigest: snapshot.treeDigest,
+    sourceType: snapshot.sourceType,
+    subpath: snapshot.subpath,
+    mode: 'standalone',
+    staticOnly: false,
+    tracked: snapshot.tracked,
+    verified: snapshot.verified,
+    verifyStatus: snapshot.verifyStatus,
+    staticScan: snapshot.staticScan,
+    triggerCollisions: snapshot.triggerCollisions,
+    warning: runRes.warning ?? null,
+    nonce: briefObj.nonce,
+  };
+}
+
+export function recordInstalledAudit(
+  home,
+  name,
+  {
+    filePath = null,
+    content = null,
+    runner = 'agent-subagent',
+    isolationLevel = 'agent-subagent',
+    installedSkillsProvider = null,
+  } = {}
+) {
+  validateSkillName(name);
+  assertAuditSubmissionInput({ filePath, content });
+  const snapshot = inspectInstalledSkill(home, name, { installedSkillsProvider });
+  const { body, modelVerdict, verdict } = readAndValidateAuditSubmission(snapshot, {
+    filePath,
+    content,
+  });
+
+  const saved = writeCanonicalAudit(home, {
+    staged: snapshot,
+    verdict,
+    modelVerdict,
+    runner,
+    isolationLevel,
+    reportBody: body,
+  });
+
+  return {
+    ...saved,
+    treeDigest: snapshot.treeDigest,
+    sourceType: snapshot.sourceType,
+    subpath: snapshot.subpath,
+    mode: 'record',
+    staticOnly: false,
+    tracked: snapshot.tracked,
+    verified: snapshot.verified,
+    verifyStatus: snapshot.verifyStatus,
+    staticScan: snapshot.staticScan,
+    triggerCollisions: snapshot.triggerCollisions,
     warning: null,
   };
 }
@@ -1053,6 +1219,7 @@ export function readAudit(home, name, digest) {
     skill: frontmatter.skill,
     digest: frontmatter.digest,
     source: frontmatter.source ?? null,
+    origin: frontmatter.origin ?? 'staged',
     verdict: effectiveVerdict,
     modelVerdict: frontmatter.modelVerdict ?? frontmatter.verdict,
     runner: frontmatter.runner ?? null,

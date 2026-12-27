@@ -14,6 +14,7 @@ import {
   listBackups,
   listSkills,
   readLock,
+  recordAuditMetadata,
   removeSkill,
   rollbackSkill,
   verifySkills,
@@ -528,6 +529,149 @@ test('adoptSkills: reads legacy pinnedCommit from skills-sources.json as git pro
     assert.equal(res.adopted[0].subpath, 'skills/legacy-pinned');
     assert.equal(res.adopted[0].commit, sha);
     assert.equal(res.adopted[0].auditVerdict, 'ADOPTED');
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('lockstore: recordAuditMetadata validates inputs, skips untracked/drift/missing/digest-mismatch, and updates tracked OK entries narrowly', () => {
+  const base = makeTempDir('rsm-lock-audit-meta-');
+  try {
+    const home = path.join(base, 'home');
+    const validFile = `.audits/tracked-ok-${'a'.repeat(40)}.md`;
+
+    // 1. Input validation (all exit 2, zero lockfile creation)
+    assert.throws(
+      () => recordAuditMetadata(home, '../bad', { auditFile: validFile, auditVerdict: 'PASS' }),
+      (err) => err instanceof RsmError && err.code === 'INVALID_SKILL_NAME' && err.exitCode === 2
+    );
+    for (const badFile of [
+      null,
+      '',
+      '   ',
+      '.audits/',
+      '.audits/sub/file.md',
+      '.audits/a..b.md',
+      '.audits/has space.md',
+      '.audits/file.txt',
+      '.audits/file.md\n',
+      'audits/file.md',
+    ]) {
+      assert.throws(
+        () => recordAuditMetadata(home, 'tracked-ok', { auditFile: badFile, auditVerdict: 'PASS' }),
+        (err) => err instanceof RsmError && err.code === 'INVALID_AUDIT_METADATA' && err.exitCode === 2
+      );
+    }
+    for (const badVerdict of ['ADOPTED', 'OK', 'pass', '', null, undefined]) {
+      assert.throws(
+        () => recordAuditMetadata(home, 'tracked-ok', { auditFile: validFile, auditVerdict: badVerdict }),
+        (err) => err instanceof RsmError && err.code === 'INVALID_VERDICT' && err.exitCode === 2
+      );
+    }
+    assert.throws(
+      () =>
+        recordAuditMetadata(home, 'tracked-ok', {
+          auditFile: validFile,
+          auditVerdict: 'PASS',
+          expectedDigest: 'bad-digest',
+        }),
+      (err) => err instanceof RsmError && err.code === 'INVALID_DIGEST' && err.exitCode === 2
+    );
+    assert.equal(fs.existsSync(path.join(home, 'skills-lock.json')), false);
+
+    // 2. Untracked skill / missing lockfile -> clean no-op with zero writes
+    const noLockRes = recordAuditMetadata(home, 'unmanaged-one', {
+      auditFile: validFile,
+      auditVerdict: 'PASS',
+    });
+    assert.deepEqual(noLockRes, {
+      updated: false,
+      reason: 'untracked',
+      name: 'unmanaged-one',
+      lockEntry: null,
+    });
+    assert.equal(fs.existsSync(path.join(home, 'skills-lock.json')), false);
+
+    // 3. Tracked verified skill with overrideReason preserved
+    const pkg = makeSkillPackage(base, 'pkg-tracked', {
+      name: 'tracked-ok',
+      files: { 'note.txt': 'v1\n' },
+    });
+    const staged = stageSource(home, { source: pkg });
+    recordAudit(home, 'tracked-ok', { content: 'VERDICT: BLOCK\n- initial\n' });
+    const applied = applySkill(home, 'tracked-ok', {
+      commit: staged.digest,
+      allowBlock: true,
+      reason: 'Approved for testing',
+    });
+    const originalInstalledAt = applied.installedAt;
+    const activeSkillMd = path.join(home, 'skills', 'tracked-ok', 'SKILL.md');
+    const bytesBefore = fs.readFileSync(activeSkillMd);
+
+    // Digest mismatch -> zero writes
+    const lockBeforeMismatch = fs.readFileSync(path.join(home, 'skills-lock.json'), 'utf8');
+    const mismatchRes = recordAuditMetadata(home, 'tracked-ok', {
+      auditFile: validFile,
+      auditVerdict: 'WARN',
+      expectedDigest: 'b'.repeat(40),
+    });
+    assert.equal(mismatchRes.updated, false);
+    assert.equal(mismatchRes.reason, 'digest-mismatch');
+    assert.equal(mismatchRes.lockEntry.auditVerdict, 'BLOCK');
+    assert.equal(fs.readFileSync(path.join(home, 'skills-lock.json'), 'utf8'), lockBeforeMismatch);
+
+    // Matching digest + verified OK -> updates ONLY auditFile and auditVerdict
+    const newAuditFile = `.audits/tracked-ok-${staged.digest}.md`;
+    const okRes = recordAuditMetadata(home, 'tracked-ok', {
+      auditFile: `  ${newAuditFile}  `,
+      auditVerdict: 'WARN',
+      expectedDigest: staged.digest,
+    });
+    assert.equal(okRes.updated, true);
+    assert.equal(okRes.reason, null);
+    assert.equal(okRes.name, 'tracked-ok');
+    assert.equal(okRes.lockEntry.auditFile, newAuditFile);
+    assert.equal(okRes.lockEntry.auditVerdict, 'WARN');
+    assert.equal(okRes.lockEntry.installedAt, originalInstalledAt);
+    assert.equal(okRes.lockEntry.overrideReason, 'Approved for testing');
+    assert.deepEqual(okRes.lockEntry.files, applied.files);
+    assert.equal(readLock(home).skills['tracked-ok'].auditVerdict, 'WARN');
+    assert.equal(bytesBefore.equals(fs.readFileSync(activeSkillMd)), true);
+
+    // 4. Adopted skill upgraded from ADOPTED to PASS
+    const adoptedDir = path.join(home, 'skills', 'adopted-one');
+    fs.mkdirSync(adoptedDir, { recursive: true });
+    fs.writeFileSync(path.join(adoptedDir, 'SKILL.md'), '---\nname: adopted-one\ndescription: Adopted\n---\n');
+    const adoptRes = adoptSkills(home, { names: ['adopted-one'] });
+    const adoptedDigest = adoptRes.adopted[0].commit;
+    const adoptedUpdate = recordAuditMetadata(home, 'adopted-one', {
+      auditFile: `.audits/adopted-one-${adoptedDigest}.md`,
+      auditVerdict: 'PASS',
+      expectedDigest: adoptedDigest,
+    });
+    assert.equal(adoptedUpdate.updated, true);
+    assert.equal(readLock(home).skills['adopted-one'].auditVerdict, 'PASS');
+
+    // 5. Drifted skill -> blocked with reason: 'drift' and zero writes
+    const lockBeforeDrift = fs.readFileSync(path.join(home, 'skills-lock.json'), 'utf8');
+    fs.appendFileSync(path.join(home, 'skills', 'tracked-ok', 'note.txt'), 'tampered\n');
+    const driftRes = recordAuditMetadata(home, 'tracked-ok', {
+      auditFile: newAuditFile,
+      auditVerdict: 'PASS',
+    });
+    assert.equal(driftRes.updated, false);
+    assert.equal(driftRes.reason, 'drift');
+    assert.equal(fs.readFileSync(path.join(home, 'skills-lock.json'), 'utf8'), lockBeforeDrift);
+
+    // 6. Missing active directory -> blocked with reason: 'missing' and zero writes
+    fs.rmSync(path.join(home, 'skills', 'tracked-ok'), { recursive: true, force: true });
+    const missingRes = recordAuditMetadata(home, 'tracked-ok', {
+      auditFile: newAuditFile,
+      auditVerdict: 'PASS',
+    });
+    assert.equal(missingRes.updated, false);
+    assert.equal(missingRes.reason, 'missing');
+    assert.equal(fs.readFileSync(path.join(home, 'skills-lock.json'), 'utf8'), lockBeforeDrift);
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }

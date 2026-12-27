@@ -23,6 +23,8 @@ import {
 import { appendOverrideReason, readAudit } from './vetter.mjs';
 
 const GIT_SHA_RE = /^[0-9a-f]{40}$/;
+const AUDIT_FILE_REL_RE = /^\.audits\/[^\s/\\\0]+\.md$/;
+const VALID_AUDIT_VERDICTS = new Set(['PASS', 'WARN', 'BLOCK']);
 
 function comparePosix(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -838,5 +840,93 @@ export function adoptSkills(home, { names = [], all = false, source = null, subp
   return {
     adopted,
     skipped,
+  };
+}
+
+export function recordAuditMetadata(
+  home,
+  name,
+  { auditFile, auditVerdict, expectedDigest = null } = {}
+) {
+  validateSkillName(name);
+
+  if (typeof auditFile !== 'string' || /[\r\n\0]/.test(auditFile)) {
+    throw new RsmError(
+      'INVALID_AUDIT_METADATA',
+      `Invalid auditFile path: ${JSON.stringify(auditFile)}`,
+      2
+    );
+  }
+  const trimmedAuditFile = auditFile.trim();
+  if (!AUDIT_FILE_REL_RE.test(trimmedAuditFile) || trimmedAuditFile.includes('..')) {
+    throw new RsmError(
+      'INVALID_AUDIT_METADATA',
+      `Invalid auditFile path: ${JSON.stringify(auditFile)} (expected .audits/<filename>.md)`,
+      2
+    );
+  }
+
+  if (typeof auditVerdict !== 'string' || !VALID_AUDIT_VERDICTS.has(auditVerdict)) {
+    throw new RsmError(
+      'INVALID_VERDICT',
+      `Invalid auditVerdict: ${JSON.stringify(auditVerdict)} (expected PASS, WARN, or BLOCK)`,
+      2
+    );
+  }
+
+  if (expectedDigest !== null && expectedDigest !== undefined) {
+    validateDigest(expectedDigest);
+  }
+
+  const lock = readLock(home);
+  if (!Object.prototype.hasOwnProperty.call(lock.skills, name)) {
+    return {
+      updated: false,
+      reason: 'untracked',
+      name,
+      lockEntry: null,
+    };
+  }
+
+  const v = verifySkills(home, name).results[0];
+  if (v.status === 'MISSING') {
+    return {
+      updated: false,
+      reason: 'missing',
+      name,
+      lockEntry: canonicalizeLockEntry(lock.skills[name]),
+    };
+  }
+  if (v.status !== 'OK') {
+    return {
+      updated: false,
+      reason: 'drift',
+      name,
+      lockEntry: canonicalizeLockEntry(lock.skills[name]),
+    };
+  }
+
+  if (
+    expectedDigest !== null &&
+    expectedDigest !== undefined &&
+    expectedDigest !== lock.skills[name].commit
+  ) {
+    return {
+      updated: false,
+      reason: 'digest-mismatch',
+      name,
+      lockEntry: canonicalizeLockEntry(lock.skills[name]),
+    };
+  }
+
+  lock.skills[name].auditFile = trimmedAuditFile;
+  lock.skills[name].auditVerdict = auditVerdict;
+  writeLock(home, lock);
+
+  return {
+    updated: true,
+    reason: null,
+    name,
+    lockEntry: canonicalizeLockEntry(lock.skills[name]),
   };
 }
