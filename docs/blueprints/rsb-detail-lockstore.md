@@ -10,7 +10,7 @@ Scope: the Lockstore part of Riftspec Skills Manager — canonical lockfile mana
 
 #### 1. Responsibility
 
-Owns `<home>/skills-lock.json`, the active `<home>/skills/` directory for tracked skills, and `<home>/.backups/`; enforces the digest and audit-verdict apply gate, performs atomic backups and installations, verifies installed file integrity against pinned digests, rolls back to prior backups, removes tracked skills, and adopts existing unmanaged skills cleanly.
+Owns `<home>/skills-lock.json`, the active `<home>/skills/` directory for tracked skills, and `<home>/.backups/`; enforces the digest and audit-verdict apply gate, performs atomic backups and installations, verifies installed file integrity against pinned digests, rolls back to prior backups, removes tracked skills, adopts existing unmanaged skills cleanly, and updates audit metadata on already-tracked lock entries without touching unmanaged skills.
 
 #### 2. Concepts and states
 
@@ -21,7 +21,7 @@ Owns `<home>/skills-lock.json`, the active `<home>/skills/` directory for tracke
 
 #### 3. Seams
 
-1. Interface to Lockstore, offers: `applySkill(name, options)`, `verifySkills(nameOrAll)`, `listSkills()`, `rollbackSkill(name, options)`, `removeSkill(name, options)`, and `adoptSkills(namesOrAll, options)`.
+1. Interface to Lockstore, offers: `applySkill(name, options)`, `verifySkills(nameOrAll)`, `listSkills()`, `rollbackSkill(name, options)`, `removeSkill(name, options)`, `adoptSkills(namesOrAll, options)`, and `recordAuditMetadata(home, name, { auditFile, auditVerdict })` to update audit metadata on an already-tracked skill entry in `<home>/skills-lock.json` without mutating `<home>/skills/` or adopting unmanaged skills.
 2. Intake to Lockstore, offers: read-only enumeration of installed skills under `<home>/skills/`, their `SKILL.md` frontmatter, and current file trees for trigger-collision and diff checks, plus tracked lock entries for `check`.
 3. Lockstore to Intake, needs: the staged package metadata (exact digest, source, subpath) and staged files directory `<home>/.quarantine/<name>/files/`, plus `clearQuarantine(name)` after successful activation.
 4. Lockstore to Vetter, needs: `readAudit(name, digest)` to verify that `<home>/.audits/<name>-<digest>.md` exists and read its verdict, and `appendOverrideReason(name, digest, reason)` when `--allow-block --reason` is used.
@@ -38,6 +38,8 @@ Owns `<home>/skills-lock.json`, the active `<home>/skills/` directory for tracke
 7. Given an error occurs while copying files into the staging sibling directory before swap, when Lockstore handles the failure, then Lockstore removes the incomplete sibling directory and leaves any prior `<home>/skills/<name>` and `<home>/skills-lock.json` intact.
 8. Given `rollback <name>` is invoked when no backup snapshot exists under `<home>/.backups/<name>-*/`, when Lockstore looks up snapshots, then Lockstore exits with a clear error listing zero available backups.
 9. Given `skills-lock.json` does not exist yet on a clean workstation, when Lockstore performs a read operation (`list`, `verify`), then Lockstore treats the tracked set as empty without error and still reports any unmanaged directories present under `<home>/skills/`.
+10. Realizes vision-3.10. Given the operator already has tracked or unmanaged skills installed locally, when they audit one or more installed skills, then Lockstore updates `auditFile` and `auditVerdict` in `<home>/skills-lock.json` via `recordAuditMetadata(home, name, { auditFile, auditVerdict })` strictly when the skill is already tracked, a real model or recorded audit completed, and its installed files match its pinned state, while leaving unmanaged skills strictly untouched with zero auto-adoption and zero mutations to `<home>/skills/`.
+11. Given `recordAuditMetadata(home, name, { auditFile, auditVerdict })` is called for an unmanaged skill absent from `skills-lock.json` (or when `skills-lock.json` does not exist), when Lockstore checks the lock record, then Lockstore performs zero writes to `skills-lock.json` and `<home>/skills/` and returns a clean no-op result indicating the skill is untracked.
 
 #### 5. Inside
 
@@ -53,6 +55,7 @@ Owns `<home>/skills-lock.json`, the active `<home>/skills/` directory for tracke
 3. `skills-lock.json` is written atomically (write temporary sibling file in `<home>` then `fs.renameSync`) so an interrupted process never corrupts the lockfile (Layer 1, vision-6.4).
 4. `verify` checks 100% of files inside every tracked skill directory (detecting single-byte modifications, unexpected extra files, and deleted files) using Node.js `node:crypto` SHA-256 (Layer 1, vision-6.4).
 5. `adopt` performs strictly read-only inspection on `<home>/skills/<name>/` and mutates zero files inside the adopted skill directory (Layer 1, vision-6.4).
+6. `recordAuditMetadata` mutates zero files under `<home>/skills/`, never creates new skill entries in `skills-lock.json` (zero auto-adoption), validates `auditVerdict` is strictly one of `PASS`, `WARN`, or `BLOCK`, and writes `skills-lock.json` atomically only for an already-tracked entry (Layer 1, vision-6.4).
 
 #### 7. Construction
 
@@ -60,6 +63,7 @@ Owns `<home>/skills-lock.json`, the active `<home>/skills/` directory for tracke
 2. Perform active skill swaps by copying `<home>/.quarantine/<name>/files/` into `<home>/skills/.tmp-<name>-<pid>/`, moving any existing `<home>/skills/<name>` into `<home>/.backups/<name>-<timestamp>/files/` (writing `backup-meta.json` alongside), renaming the temporary sibling into `<home>/skills/<name>`, atomically updating `<home>/skills-lock.json`, and finally removing `<home>/.quarantine/<name>/`. Reason: meets detail.lockstore-6.1 and detail.lockstore-6.2 on the same filesystem without partial installs.
 3. During `adopt`, if `<home>/skills-sources.json` exists from a legacy prototype setup and the operator did not override `--source`, read matching source URL, subpath, and commit metadata from it (read-only, never deleting the legacy file automatically) while always recomputing fresh per-file SHA-256 digests from the live `<home>/skills/<name>/` tree. Reason: enables clean zero-loss migration of existing skills (`kami`, `docx`, `xlsx`, `doc-coauthoring`, `copy-editing`) per vision-3.7.
 4. Store `skills-lock.json` with deterministic sorted keys (sorted skill names and sorted relative file paths) formatted with 2-space indentation and a trailing newline. Reason: keeps lockfile diffs human-readable and reproducible.
+5. Implement `recordAuditMetadata(home, name, { auditFile, auditVerdict })` in the lockfile manager to read `<home>/skills-lock.json`, return `{ updated: false, reason: "untracked" }` with zero writes when `skills[name]` does not exist, validate that `auditFile` is non-empty and `auditVerdict` is strictly `PASS`, `WARN`, or `BLOCK`, update only `auditFile` and `auditVerdict` on `skills[name]`, and persist atomically via the sorted-key writer (`detail.lockstore-6.3`, `detail.lockstore-7.4`). Reason: keeps audit-metadata updates narrow, deterministic, and strictly non-destructive to unmanaged skills.
 
 #### 8. Costs
 

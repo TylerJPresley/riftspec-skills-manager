@@ -1,6 +1,6 @@
 # Riftspec Skills Manager
 
-Version: 0.1.0
+Version: 0.2.0
 Status: Approved
 Blueprint status: Approved
 
@@ -10,12 +10,12 @@ Scope: the whole Riftspec Skills Manager, its human operator, its coding-agent a
 
 ### 1. Need
 
-A person who relies on personal AI coding agents installs reusable skill packages from public repositories and local folders, yet common installation flows pull unreviewed remote code straight into active agent directories or execute opaque remote package runners without pinning commits. Malicious or drifting skill instructions can hide prompt overrides, credential-exfiltration directives, or unexpected scripts that an agent loads automatically on the following session. The operator wants a local-first manager that stages every incoming skill in quarantine, scans and blindly vets it with their own model runner, pins exact commits and file digests, and never updates or activates a skill without explicit human approval.
+A person who relies on personal AI coding agents installs reusable skill packages from public repositories and local folders, yet common installation flows pull unreviewed remote code straight into active agent directories or execute opaque remote package runners without pinning commits. Malicious or drifting skill instructions can hide prompt overrides, credential-exfiltration directives, or unexpected scripts that an agent loads automatically on the following session. The operator wants a local-first manager that stages every incoming skill in quarantine, scans and blindly vets both staged and already-installed skills read-only with their own model runner, pins exact commits and file digests, and never updates or activates a skill without explicit human approval.
 
 ### 2. Actors and outsiders
 
-1. **The operator (actor):** the workstation owner who adds, reviews, approves, updates, verifies, rolls back, adopts, or removes personal AI agent skills.
-2. **A coding agent (actor):** an AI coding assistant running in a harness on the workstation that loads installed skills and may orchestrate staged vetting on the operator's behalf without bypassing human approval.
+1. **The operator (actor):** the workstation owner who adds, reviews, approves, audits, updates, verifies, rolls back, adopts, or removes personal AI agent skills.
+2. **A coding agent (actor):** an AI coding assistant running in a harness on the workstation that loads installed skills and may orchestrate staged vetting and read-only installed-skill audits on the operator's behalf without bypassing human approval.
 3. **Upstream skill sources (outsider):** remote Git repositories reachable over HTTPS or SSH and local Git repositories or plain directories containing skill packages.
 4. **Local model runners (outsider):** headless-capable CLI coding harnesses present on the workstation or a local OpenAI-compatible HTTP model endpoint invoked to perform read-only blind vetting.
 5. **The workstation environment (outsider):** the local filesystem, user home directory, executable search path, terminal TTY, and system Git binary that host installed skills and manager state.
@@ -31,10 +31,11 @@ A person who relies on personal AI coding agents installs reusable skill package
 7. Given the operator already has unmanaged skills installed locally, when they adopt those skills, then the manager records their provenance and per-file integrity digests in the lock record without overwriting their installed files.
 8. Given the operator works in an interactive terminal or a coding agent runs automated commands, when either invokes the manager, then an interactive terminal presents the guided menu while non-interactive invocations run headless commands with machine-readable output and never hang on prompts.
 9. Given the operator sets up the manager on their workstation, when they run the local installer, then both the executable launcher and the companion global skill are installed so coding agents follow the staged vetting and approval workflow.
+10. Given the operator already has tracked or unmanaged skills installed locally, when they audit one or more installed skills, then the manager inspects their installed files strictly read-only without execution or quarantine copying, reports static security findings and trigger collisions, supports standalone blind model review or agent-initiated brief recording in addition to fast static-only scans, and updates audit metadata only on already-tracked skills while leaving active skill files and unmanaged skills untouched.
 
 ### 4. Focus
 
-Riftspec Skills Manager covers vetting, commit-pinning, installing, updating, verifying, adopting, rolling back, and removing personal global AI agent skills on one workstation, together with its interactive menu, headless CLI, local installer, and companion global agent skill. It does not cover project-scoped repository skill installations in v1, hosted cloud vulnerability scanners, automatic background updates, package registries or remote skill marketplaces, or executing untrusted remote installers.
+Riftspec Skills Manager covers vetting, auditing already-installed skills, commit-pinning, installing, updating, verifying, adopting, rolling back, and removing personal global AI agent skills on one workstation, together with its interactive menu, headless CLI, local installer, and companion global agent skill. It does not cover project-scoped repository skill installations in v1, hosted cloud vulnerability scanners, automatic background updates, package registries or remote skill marketplaces, or executing untrusted remote installers.
 
 ### 5. Success measures
 
@@ -46,12 +47,13 @@ Riftspec Skills Manager covers vetting, commit-pinning, installing, updating, ve
 6. Existing unmanaged personal skills can be adopted into the lock record with zero file loss (vision-3.7).
 7. Every non-interactive invocation terminates cleanly without hanging on standard input and emits valid structured output where requested (vision-3.8).
 8. The local installer installs, verifies, dry-runs, and uninstalls both the launcher and the companion global skill cleanly, including inside isolated test home directories (vision-3.9).
+9. Auditing one or all installed skills inspects both tracked and unmanaged skills strictly read-only with zero file mutations and zero quarantine writes, supports fast static-only scanning as well as standalone or agent-initiated blind model audits, persists reports bound to each skill's current verified digest for model or recorded audits, and updates lock audit metadata only for already-tracked skills (vision-3.10).
 
 ### 6. Qualities and constraints
 
 1. **Zero-dependency local runtime:** MIT-licensed, zero external npm runtime dependencies, built on Node.js 20+ ES modules and system Git invoked strictly without a shell, set by the Owner.
-2. **Quarantine isolation:** staged upstream files stay hidden from agent skill loaders, are never placed on any harness skill-discovery path or loaded as active skills, and zero bundled scripts, version-control hooks, submodules, or package installers are ever executed during staging, static scanning, or vetting; version-control metadata never enters the active skills directory, set by the Owner.
-3. **Defense-in-depth vetting:** every incoming skill passes both deterministic static analysis (blocking prompt overrides, hidden directives, bidirectional or zero-width spoofing, credential paths, piped shell downloads, base64 execution, and npm lifecycle install hooks; warning on scripts, outbound network primitives, and dynamic execution) and blind model review treating skill content strictly as inert untrusted data in a non-executing or tool-disabled evaluation session—preferring toolless text-only evaluation or hard tool-disabled runners, surfacing each runner's execution-isolation level to the operator, and enforcing an unconditional deterministic static `BLOCK` floor, set by the Owner.
+2. **Quarantine isolation:** staged upstream files stay hidden from agent skill loaders, are never placed on any harness skill-discovery path or loaded as active skills, and zero bundled scripts, version-control hooks, submodules, or package installers are ever executed during staging, static scanning, vetting, or auditing already-installed skills; version-control metadata never enters the active skills directory, set by the Owner.
+3. **Defense-in-depth vetting:** every incoming skill passes both deterministic static analysis (blocking prompt overrides, hidden directives, bidirectional or zero-width spoofing, credential paths, piped shell downloads, base64 execution, and npm lifecycle install hooks; warning on scripts, outbound network primitives, and dynamic execution) and blind model review treating skill content strictly as inert untrusted data in a non-executing or tool-disabled evaluation session—preferring toolless text-only evaluation or hard tool-disabled runners, surfacing each runner's execution-isolation level to the operator, and enforcing an unconditional deterministic static `BLOCK` floor—and already-installed skills can be audited on demand through the same read-only static scanner and non-executing blind review rubric with the same unconditional static `BLOCK` floor, set by the Owner.
 4. **Explicit approval and pinning:** no silent auto-updates and no unvetted activation; every installed copy is bound to an exact upstream commit or local tree digest plus per-file cryptographic digests, with backups before replacement, set by the Owner.
 5. **Global personal scope for v1:** all active skills and manager state live under the user's global agents directory (overridable for isolated testing), set by the Owner.
 6. **Non-interactive safety:** automated and agent-driven runs never block waiting for interactive terminal input and support machine-readable output, set by the Owner.
@@ -99,3 +101,4 @@ None.
 3. Require zero external npm runtime dependencies on MIT-licensed Node.js 20+ ESM and shell-free system Git calls. Reason: keeps the security tool itself auditable, supply-chain clean, and free of third-party install scripts.
 4. Bundle a companion global skill alongside the executable launcher and migrate existing unmanaged skills via adoption. Reason: closes the behavioral bypass path where coding agents might run external installers directly and brings existing skills cleanly under digest tracking.
 5. Provide both a guided interactive terminal menu and headless scriptable subcommands with dual standalone/agent-initiated vetting. Reason: serves human operators interactively without sacrificing automation, CI verification, or subagent-native review workflows.
+6. Support read-only auditing of already-installed tracked and unmanaged skills in static-only, standalone blind-model, and agent-initiated brief modes without auto-adoption. Reason: lets the operator verify existing skills on disk with the same non-executing security rigor used for incoming skills while preserving explicit human control over tracking and mutations.

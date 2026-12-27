@@ -10,7 +10,7 @@ Scope: the Intake part of Riftspec Skills Manager — upstream fetching into qua
 
 #### 1. Responsibility
 
-Fetches upstream Git repositories and local paths strictly into the isolated quarantine area, auto-discovers skill packages inside the fetched source, runs the deterministic static security scanner across all staged files, checks frontmatter trigger collisions against installed skills, and summarizes file diffs against any installed copy. Never writes into the active skills directory or mutates the lock record.
+Fetches upstream Git repositories and local paths strictly into the isolated quarantine area, auto-discovers skill packages inside the fetched source, inspects already-installed skills in `<home>/skills/` strictly read-only for audits, runs the deterministic static security scanner across all staged or inspected files, checks frontmatter trigger collisions against installed skills, and summarizes file diffs against any installed copy. Never writes into the active skills directory or mutates the lock record.
 
 #### 2. Concepts and states
 
@@ -20,12 +20,13 @@ Fetches upstream Git repositories and local paths strictly into the isolated qua
 4. **Static finding:** a deterministic finding with `severity` (`BLOCK` or `WARN`), `ruleId`, `file` (package-relative POSIX path), `line` (1-based line number), and concise `excerpt` or explanation.
 5. **Trigger collision:** an overlap finding naming an already-installed skill whose frontmatter `name` matches or whose `description` shares trigger phrases with the staged package.
 6. **Quarantine state:** `empty` (no directory), `staged` (files and metadata present in `<home>/.quarantine/<name>/`), or `cleared` (removed after apply or explicit discard).
+7. **Installed skill inspection:** a read-only in-memory snapshot of an installed skill under `<home>/skills/<name>/` holding its validated name, live deterministic `tree-<sha256>` digest, canonical audit digest (the pinned 40-character Git commit SHA when tracked in Lockstore and verified unmodified against its pinned file hashes, or the live `tree-<sha256>` digest otherwise), tracked and verified-unmodified status, package file contents (excluding `.git/`), static scan findings (`BLOCK`/`WARN` with `file:line`), and trigger collisions against all other installed skills.
 
 #### 3. Seams
 
-1. Interface to Intake, offers: `stageSource(options)` returning discovered packages, staged package metadata, static findings, trigger collisions, and diff summary; `checkUpdates(trackedEntries)` returning upstream HEAD revision and update availability for each tracked Git or local source without mutating active skills.
-2. Intake to Lockstore, needs: read-only access to installed skill directories, their parsed `SKILL.md` frontmatter (`name` and `description`), and existing file contents for trigger-collision checks and diff summaries.
-3. Vetter to Intake, offers: read-only access to a staged package's metadata (exact digest, source, subpath), complete list of staged package files (excluding `.git`), and deterministic static findings.
+1. Interface to Intake, offers: `stageSource(options)` returning discovered packages, staged package metadata, static findings, trigger collisions, and diff summary; `checkUpdates(trackedEntries)` returning upstream HEAD revision and update availability for each tracked Git or local source without mutating active skills; and `inspectInstalledSkill(home, name)` returning a read-only installed skill inspection (tree digest, canonical digest, package files excluding `.git/`, static findings, and trigger collisions against all other installed skills) without copying into `<home>/.quarantine/` or mutating `<home>/skills/`.
+2. Intake to Lockstore, needs: read-only access to installed skill directories, their parsed `SKILL.md` frontmatter (`name` and `description`), existing file contents for trigger-collision checks and diff summaries, and tracked lock entry plus integrity status during `inspectInstalledSkill` to resolve whether the canonical audit digest is the pinned 40-character Git commit SHA or the live `tree-<sha256>` digest.
+3. Vetter to Intake, offers: read-only access to a staged package's metadata (exact digest, source, subpath), complete list of staged package files (excluding `.git`), and deterministic static findings, plus read-only `inspectInstalledSkill(home, name)` snapshots for auditing installed skills directly without quarantine staging.
 4. Lockstore to Intake, offers: read-only access to the staged package tree and exact digest for apply verification, plus `clearQuarantine(name)` to remove `<home>/.quarantine/<name>/` once apply succeeds.
 5. Intake to upstream skill sources, needs: read-only `git clone` / `git ls-remote` access over HTTPS or SSH for remote Git URLs (relying on the system `git` binary, git-cli documentation for Git 2.x), or local filesystem read permissions for local Git repositories and directories.
 6. Intake to the workstation environment, needs: read/write access under `<home>/.quarantine/` and shell-free process invocation of system `git`.
@@ -53,6 +54,9 @@ Fetches upstream Git repositories and local paths strictly into the isolated qua
 9. Given a staged package shares the same `name` as a differently sourced installed skill or shares high token overlap in frontmatter `description` triggers with any installed skill, when Intake completes trigger-collision analysis, then Intake reports each colliding installed skill name and overlapping trigger terms.
 10. Given an installed copy of the same skill already exists in `<home>/skills/<name>`, when Intake completes staging, then Intake computes an exact diff summary listing added, modified, removed, and unchanged files plus unified hunk counts or previews between the installed copy and the staged package.
 11. Given a skill already has a stale directory at `<home>/.quarantine/<name>/`, when Intake stages a new revision for `<name>`, then Intake replaces the quarantine directory atomically via a temporary sibling directory inside `<home>/.quarantine/` so interrupted fetches never leave half-written staged packages.
+12. Realizes vision-3.10. Given the operator already has tracked or unmanaged skills installed locally, when they audit one or more installed skills, then Intake runs `inspectInstalledSkill(home, name)` strictly read-only against `<home>/skills/<name>/` without copying files into `<home>/.quarantine/` or mutating `<home>/skills/`, computes the live `tree-<sha256>` digest, resolves the canonical audit digest (the pinned 40-character Git commit SHA when tracked in Lockstore and verified unmodified against its pinned file hashes, or the live `tree-<sha256>` digest otherwise), reads every package file excluding `.git/` without following escaping symlinks, runs the full deterministic static scanner (`detail.intake-4.7` and `detail.intake-4.8`), and checks trigger collisions against all other installed skills.
+13. Given an installed skill directory under `<home>/skills/<name>/` contains a symlink resolving outside the skill package root, when Intake runs `inspectInstalledSkill(home, name)`, then Intake emits a deterministic `BLOCK` finding with the offending package-relative path and line `1`, refuses to follow or read the escaping target, and excludes the escaping target from the tree digest.
+14. Given `inspectInstalledSkill(home, name)` is called for a skill name that fails path-safety validation (`detail.intake-4.6`) or does not exist under `<home>/skills/`, when Intake resolves the target directory, then Intake refuses with a clear validation or not-found error without creating or mutating any directories.
 
 #### 5. Inside
 
@@ -60,6 +64,7 @@ Fetches upstream Git repositories and local paths strictly into the isolated qua
 2. Package discoverer (piece), which walks the fetched tree (skipping `.git/` and `node_modules/`), locates `SKILL.md` files, and parses YAML frontmatter `name` and `description`.
 3. Static scanner (piece), which scans every file line-by-line for `BLOCK` and `WARN` security patterns and records exact `file:line` evidence.
 4. Collision and diff analyzer (piece), which compares staged frontmatter triggers and file trees against installed copies from Lockstore.
+5. Installed skill inspector (piece), which performs read-only tree traversal, escaping-symlink detection, canonical digest resolution, static scanning, and peer trigger-collision checks directly against `<home>/skills/<name>/` without staging into quarantine.
 
 #### 6. Limits
 
@@ -67,8 +72,9 @@ Fetches upstream Git repositories and local paths strictly into the isolated qua
 2. Every system `git` invocation uses array-based arguments with `shell: false`, disables Git-layer code execution (hooks, fsmonitor, LFS smudge/process filters, symlinks, and submodule recursion), and rejects leading-dash URLs or refs via `--` argument separators (Layer 1, vision-6.1).
 3. Every static `BLOCK` and `WARN` finding includes a valid package-relative `file` path and 1-based `line` number (Layer 1, vision-6.3).
 4. Deterministic non-Git local tree digest hashes sorted relative POSIX paths and raw file contents with SHA-256 (excluding `.git/` and symlinks escaping the package root), producing identical digests across repeated runs on unchanged trees (Layer 1, vision-6.4).
-5. Symlinks inside a staged package that resolve outside the package root are rejected as `BLOCK` findings and never followed during scanning or staging (Layer 1, vision-6.2).
+5. Symlinks inside a staged or inspected installed package that resolve outside the package root are rejected as `BLOCK` findings and never followed during scanning, staging, or installed-skill inspection (Layer 1, vision-6.2).
 6. Network Git operations (`git clone`, `git ls-remote`) time out cleanly instead of hanging indefinitely (Layer 1, vision-6.6).
+7. `inspectInstalledSkill` makes zero writes to `<home>/skills/`, `<home>/.quarantine/`, or `<home>/skills-lock.json`, and never executes any file or script inside the inspected skill directory (Layer 1, vision-6.2).
 
 #### 7. Construction
 
@@ -78,6 +84,7 @@ Fetches upstream Git repositories and local paths strictly into the isolated qua
 4. Parse YAML frontmatter (`---` delimited block at top of `SKILL.md`) with a zero-dependency parser supporting single-line quoted/unquoted scalars and folded/literal block scalars for `name` and `description`. Reason: meets vision-6.1 without external YAML libraries.
 5. Compute description trigger overlap by lowercasing, stripping punctuation and common English stop words, tokenizing terms of length `>= 3`, and flagging overlap when normalized Jaccard similarity is `>= 0.25` or at least 4 non-stop trigger tokens overlap between two distinct skills. Reason: catches realistic skill-routing collisions while avoiding noise from generic words.
 6. Support `RSM_HOME` environment variable and `--home <dir>` option resolving the root state directory (defaulting to `path.join(os.homedir(), ".agents")`). Reason: fulfills `structure-5.1` and enables isolated temporary-directory testing without touching live user state.
+7. Reuse the exact same deterministic tree walker, escaping-symlink `BLOCK` guard (`detail.intake-6.5`), static scanner rules (`detail.intake-4.7`, `detail.intake-4.8`), and description trigger-collision analyzer (`detail.intake-7.5`) inside `inspectInstalledSkill(home, name)` directly against `<home>/skills/<name>/`, skipping `.git/` and excluding the inspected skill itself from its peer collision set. Reason: guarantees staged vetting and installed-skill auditing enforce identical static security and digest rules with zero quarantine side effects.
 
 #### 8. Costs
 

@@ -21,7 +21,7 @@ Installs, verifies, dry-runs, and uninstalls the workstation `~/.local/bin/rsm` 
 
 #### 3. Seams
 
-1. Distribution to a coding agent, offers: the installed companion global skill (`SKILL.md` with clear frontmatter triggers) instructing agents never to use `npx skills add`, `curl|sh`, or direct writes to `~/.agents/skills/`, and mandating the `stage` -> blind `vet` (`--print-brief` + fresh read-only subagent + `--record`, or standalone `vet`) -> Owner summary -> STOP for approval -> `rsm apply <name> --commit <digest>` workflow.
+1. Distribution to a coding agent, offers: the installed companion global skill (`SKILL.md` with clear frontmatter triggers) instructing agents never to use `npx skills add`, `curl|sh`, or direct writes to `~/.agents/skills/`, mandating the `stage` -> blind `vet` (`--print-brief` + fresh read-only subagent + `--record`, or standalone `vet`) -> Owner summary -> STOP for approval -> `rsm apply <name> --commit <digest>` workflow, and documenting read-only installed-skill auditing (`rsm audit --all --static-only` and `rsm audit <name>` including `--print-brief` and `--record`).
 2. Distribution to the workstation environment, needs: read access to repository `bin/rsm.mjs` and `skills/riftspec-skills-manager/`, and read/write/chmod/unlink access to `<binDir>/rsm` and `<home>/skills/riftspec-skills-manager/`.
 
 #### 4. Rules
@@ -33,6 +33,7 @@ Installs, verifies, dry-runs, and uninstalls the workstation `~/.local/bin/rsm` 
 5. Given `RSM_HOME` or `--home <dir>` is supplied to `scripts/install.mjs` (optionally with `--bin-dir <dir>`), when Distribution runs install, check, dry-run, or uninstall, then Distribution confines 100% of reads and writes of target state to the specified directory and never touches the real `~/.agents` or `~/.local/bin`.
 6. Given the bundled companion global skill `skills/riftspec-skills-manager/SKILL.md` is inspected, when a coding agent loads it, then it explicitly forbids running `npx skills add`, `curl|sh`, `wget|sh`, or directly writing into `~/.agents/skills/`, and prescribes the exact `rsm stage` -> blind `vet` (`--print-brief` / fresh read-only subagent / `--record`, or `rsm vet`) -> present Owner summary (source, digest, static findings, trigger collisions, diff, blind verdict) -> STOP and wait for explicit Owner approval -> `rsm apply <name> --commit <digest>` sequence.
 7. Given `<binDir>` is not currently present in `$PATH` during a live install, when Distribution completes installation, then Distribution prints a single-line hint telling the operator to add `<binDir>` to `PATH`.
+8. Given the bundled companion global skill `skills/riftspec-skills-manager/SKILL.md` is inspected, when a coding agent needs to inspect already-installed skills, then the companion skill also documents `rsm audit --all --static-only` for fast deterministic scanning of installed skills and `rsm audit <name>` (including agent-initiated `--print-brief` and `--record <audit.md>`) for full read-only blind auditing without mutating active skills.
 
 #### 5. Inside
 
