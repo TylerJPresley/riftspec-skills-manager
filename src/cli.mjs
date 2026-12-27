@@ -9,7 +9,7 @@ import {
   sanitizeTerminalText,
   validateSkillName,
 } from './paths.mjs';
-import { checkUpdates, stageSource } from './intake.mjs';
+import { checkUpdates, isRemoteGitUrl, stageSource } from './intake.mjs';
 import {
   CLI_ADAPTERS,
   detectRunners,
@@ -526,7 +526,14 @@ async function interactiveManageMenu(home, prompter, stdout) {
   }
 }
 
-async function runInteractiveMenu(home, { stdin, stdout, env }) {
+function resolveMaybeLocalSource(raw, cwd) {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.startsWith('-') || isRemoteGitUrl(raw)) {
+    return raw;
+  }
+  return path.resolve(cwd, raw);
+}
+
+async function runInteractiveMenu(home, { stdin, stdout, env, cwd }) {
   const prompter = createPrompter(stdin, stdout);
   try {
     if (!loadConfig(home)) {
@@ -556,7 +563,14 @@ async function runInteractiveMenu(home, { stdin, stdout, env }) {
         if (c === '1') {
           const src = await prompter.ask('Git URL or local path (blank cancels): ');
           if (src === null || !src.trim()) continue;
-          await interactiveStageVetAndApprove(home, src.trim(), {}, prompter, stdout, env);
+          await interactiveStageVetAndApprove(
+            home,
+            resolveMaybeLocalSource(src.trim(), cwd),
+            {},
+            prompter,
+            stdout,
+            env
+          );
         } else if (c === '2') {
           const lock = readLock(home);
           const updates = checkUpdates(Object.values(lock.skills));
@@ -606,6 +620,7 @@ export async function runCli(argv = [], io = {}) {
   const stdout = io.stdout ?? process.stdout;
   const stderr = io.stderr ?? process.stderr;
   const env = io.env ?? process.env;
+  const cwd = typeof io.cwd === 'string' && io.cwd.length > 0 ? path.resolve(io.cwd) : process.cwd();
   const isTTY =
     io.isTTY !== undefined ? Boolean(io.isTTY) : Boolean(stdin?.isTTY && stdout?.isTTY);
 
@@ -632,7 +647,15 @@ export async function runCli(argv = [], io = {}) {
     return 0;
   }
 
-  const home = resolveHome(flags.home ?? null, env);
+  if (flags.home !== undefined && flags.home.trim().length === 0) {
+    return emitFailure(
+      command,
+      new RsmError('INVALID_USAGE', 'Flag --home must not be empty', 2),
+      { json, stdout, stderr }
+    );
+  }
+  const explicitHome = flags.home !== undefined ? path.resolve(cwd, flags.home.trim()) : null;
+  const home = resolveHome(explicitHome, env);
 
   // Bare `rsm`: interactive ONLY when TTY and no non-interactive override is active
   if (command === null) {
@@ -651,7 +674,7 @@ export async function runCli(argv = [], io = {}) {
       );
       return emitFailure('rsm', err, { json, stdout, stderr });
     }
-    return runInteractiveMenu(home, { stdin, stdout, env });
+    return runInteractiveMenu(home, { stdin, stdout, env, cwd });
   }
 
   try {
@@ -753,11 +776,17 @@ export async function runCli(argv = [], io = {}) {
         if (!args[0]) {
           throw new RsmError('INVALID_USAGE', 'Usage: rsm stage <source> [--subpath <p>] [--skill <name>] [--ref <ref>]', 2);
         }
+        if (flags.skill !== undefined && flags.skill.trim().length === 0) {
+          throw new RsmError('INVALID_USAGE', 'Flag --skill must not be empty', 2);
+        }
+        if (flags.ref !== undefined && flags.ref.trim().length === 0) {
+          throw new RsmError('INVALID_SOURCE', 'Flag --ref must not be empty', 2);
+        }
         const res = stageSource(home, {
-          source: args[0],
-          subpath: flags.subpath ?? null,
-          skill: flags.skill ?? null,
-          ref: flags.ref ?? null,
+          source: resolveMaybeLocalSource(args[0], cwd),
+          subpath: flags.subpath !== undefined ? flags.subpath : null,
+          skill: flags.skill !== undefined ? flags.skill : null,
+          ref: flags.ref !== undefined ? flags.ref : null,
           timeoutMs: timeoutMs ?? undefined,
           installedSkillsProvider: getInstalledSkillsMetadata,
         });
@@ -785,8 +814,12 @@ export async function runCli(argv = [], io = {}) {
         if (!args[0]) {
           throw new RsmError('INVALID_USAGE', 'Usage: rsm vet <name> [--runner <r> | --print-brief | --record <file>]', 2);
         }
-        if (flags.printBrief && flags.record) {
+        const hasRecord = flags.record !== undefined;
+        if (flags.printBrief && hasRecord) {
           throw new RsmError('INVALID_USAGE', 'Cannot combine --print-brief and --record', 2);
+        }
+        if (hasRecord && flags.record.trim().length === 0) {
+          throw new RsmError('INVALID_USAGE', 'Flag --record requires a non-empty audit file path', 2);
         }
         const name = args[0];
 
@@ -805,10 +838,10 @@ export async function runCli(argv = [], io = {}) {
           return 0;
         }
 
-        const auditRes = flags.record
-          ? recordAudit(home, name, { filePath: flags.record })
+        const auditRes = hasRecord
+          ? recordAudit(home, name, { filePath: path.resolve(cwd, flags.record) })
           : await vetStandalone(home, name, {
-              runner: flags.runner ?? null,
+              runner: flags.runner !== undefined ? flags.runner : null,
               timeoutMs: timeoutMs ?? null,
               env,
               pathEnv: env.PATH,
@@ -846,11 +879,17 @@ export async function runCli(argv = [], io = {}) {
         if (!args[0]) {
           throw new RsmError('INVALID_USAGE', 'Usage: rsm add <source> [--subpath <p>] [--skill <name>] [--ref <ref>] [--runner <r>] [--no-vet]', 2);
         }
+        if (flags.skill !== undefined && flags.skill.trim().length === 0) {
+          throw new RsmError('INVALID_USAGE', 'Flag --skill must not be empty', 2);
+        }
+        if (flags.ref !== undefined && flags.ref.trim().length === 0) {
+          throw new RsmError('INVALID_SOURCE', 'Flag --ref must not be empty', 2);
+        }
         const staged = stageSource(home, {
-          source: args[0],
-          subpath: flags.subpath ?? null,
-          skill: flags.skill ?? null,
-          ref: flags.ref ?? null,
+          source: resolveMaybeLocalSource(args[0], cwd),
+          subpath: flags.subpath !== undefined ? flags.subpath : null,
+          skill: flags.skill !== undefined ? flags.skill : null,
+          ref: flags.ref !== undefined ? flags.ref : null,
           timeoutMs: timeoutMs ?? undefined,
           installedSkillsProvider: getInstalledSkillsMetadata,
         });
@@ -874,7 +913,7 @@ export async function runCli(argv = [], io = {}) {
         let audit = null;
         if (!flags.noVet) {
           audit = await vetStandalone(home, staged.name, {
-            runner: flags.runner ?? null,
+            runner: flags.runner !== undefined ? flags.runner : null,
             timeoutMs: timeoutMs ?? null,
             env,
             pathEnv: env.PATH,
@@ -919,7 +958,7 @@ export async function runCli(argv = [], io = {}) {
       }
 
       case 'apply': {
-        if (!args[0] || !flags.commit) {
+        if (!args[0] || flags.commit === undefined || flags.commit.trim().length === 0) {
           throw new RsmError(
             'INVALID_USAGE',
             'Usage: rsm apply <name> --commit <digest> [--allow-block --reason "<text>"]',
@@ -947,11 +986,17 @@ export async function runCli(argv = [], io = {}) {
         if (!flags.all && args.length === 0) {
           throw new RsmError('INVALID_USAGE', 'Usage: rsm adopt <name...> | rsm adopt --all', 2);
         }
+        if (flags.source !== undefined && flags.source.trim().length === 0) {
+          throw new RsmError('INVALID_USAGE', 'Flag --source must not be empty', 2);
+        }
         const res = adoptSkills(home, {
           names: args,
           all: Boolean(flags.all),
-          source: flags.source ?? null,
-          subpath: flags.subpath ?? null,
+          source:
+            flags.source !== undefined
+              ? resolveMaybeLocalSource(flags.source.trim(), cwd)
+              : null,
+          subpath: flags.subpath !== undefined ? flags.subpath : null,
         });
         const human = [
           `Adopted (${res.adopted.length}): ${res.adopted.map((s) => s.name).join(', ') || 'none'}`,
@@ -965,7 +1010,9 @@ export async function runCli(argv = [], io = {}) {
         if (!args[0]) {
           throw new RsmError('INVALID_USAGE', 'Usage: rsm rollback <name> [--backup <id>]', 2);
         }
-        const res = rollbackSkill(home, args[0], { backup: flags.backup ?? null });
+        const res = rollbackSkill(home, args[0], {
+          backup: flags.backup !== undefined ? flags.backup : null,
+        });
         const human = [
           `Rolled back: ${res.name}`,
           `Restored backup: ${res.restoredBackup}`,
@@ -990,11 +1037,38 @@ export async function runCli(argv = [], io = {}) {
       }
 
       case 'config': {
+        const hasWriteOnlyFlag =
+          flags.mode !== undefined ||
+          flags.harness !== undefined ||
+          flags.model !== undefined ||
+          flags.timeoutMs !== undefined;
+        const hasMutating =
+          hasWriteOnlyFlag ||
+          flags.baseUrl !== undefined ||
+          flags.apiKeyEnv !== undefined;
+
+        if (flags.show && flags.detect) {
+          throw new RsmError('INVALID_USAGE', 'Cannot combine --show and --detect', 2);
+        }
+        if (flags.show && hasMutating) {
+          throw new RsmError('INVALID_USAGE', 'Cannot combine --show with configuration write flags', 2);
+        }
+        if (flags.detect && hasWriteOnlyFlag) {
+          throw new RsmError(
+            'INVALID_USAGE',
+            'Cannot combine --detect with configuration write flags (--mode, --harness, --model, --timeout-ms)',
+            2
+          );
+        }
+
         if (flags.detect) {
+          if (flags.baseUrl !== undefined && flags.baseUrl.trim().length === 0) {
+            throw new RsmError('INVALID_USAGE', 'Flag --base-url must not be empty', 2);
+          }
           const runners = await detectRunners({
             pathEnv: env.PATH,
-            httpBaseUrl: flags.baseUrl ?? null,
-            apiKeyEnv: flags.apiKeyEnv ?? null,
+            httpBaseUrl: flags.baseUrl !== undefined ? flags.baseUrl : null,
+            apiKeyEnv: flags.apiKeyEnv !== undefined ? flags.apiKeyEnv : null,
             env,
           });
           const lines = runners.map(
@@ -1007,15 +1081,7 @@ export async function runCli(argv = [], io = {}) {
           return 0;
         }
 
-        const hasMutating =
-          flags.mode !== undefined ||
-          flags.harness !== undefined ||
-          flags.model !== undefined ||
-          flags.baseUrl !== undefined ||
-          flags.apiKeyEnv !== undefined ||
-          flags.timeoutMs !== undefined;
-
-        if (!hasMutating) {
+        if (flags.show || !hasMutating) {
           const current = loadConfig(home);
           if (!current) {
             emitSuccess(
@@ -1040,30 +1106,43 @@ export async function runCli(argv = [], io = {}) {
         }
 
         const existing = loadConfig(home);
-        const mode = flags.mode ?? existing?.mode;
+        const mode = flags.mode !== undefined ? flags.mode : existing?.mode;
         if (mode !== 'cli' && mode !== 'http') {
           throw new RsmError('INVALID_USAGE', 'Config requires --mode cli or --mode http', 2);
         }
 
         let nextConfig;
         if (mode === 'cli') {
-          const harness = flags.harness ?? existing?.cli?.harness ?? null;
+          if (flags.harness !== undefined && flags.harness.trim().length === 0) {
+            throw new RsmError('INVALID_USAGE', 'Flag --harness must not be empty', 2);
+          }
+          const harness = flags.harness !== undefined ? flags.harness : existing?.cli?.harness ?? null;
           if (!harness) {
             throw new RsmError('INVALID_USAGE', '--mode cli requires --harness <id>', 2);
           }
+          const sameHarness = existing?.cli?.harness === harness;
           nextConfig = {
             mode: 'cli',
             timeoutMs: timeoutMs ?? existing?.timeoutMs ?? 120_000,
             cli: {
               harness,
-              model: flags.model !== undefined ? flags.model : existing?.cli?.model ?? null,
-              customArgs: existing?.cli?.customArgs ?? null,
+              model:
+                flags.model !== undefined
+                  ? (flags.model.trim() || null)
+                  : (sameHarness ? existing?.cli?.model ?? null : null),
+              customArgs: sameHarness ? existing?.cli?.customArgs ?? null : null,
             },
             http: existing?.http ?? { baseUrl: null, model: null, apiKeyEnv: null },
           };
         } else {
-          const baseUrl = flags.baseUrl ?? existing?.http?.baseUrl ?? null;
-          const model = flags.model ?? existing?.http?.model ?? null;
+          if (flags.baseUrl !== undefined && flags.baseUrl.trim().length === 0) {
+            throw new RsmError('INVALID_USAGE', 'Flag --base-url must not be empty', 2);
+          }
+          if (flags.model !== undefined && flags.model.trim().length === 0) {
+            throw new RsmError('INVALID_USAGE', 'Flag --model must not be empty for HTTP mode', 2);
+          }
+          const baseUrl = flags.baseUrl !== undefined ? flags.baseUrl : existing?.http?.baseUrl ?? null;
+          const model = flags.model !== undefined ? flags.model : existing?.http?.model ?? null;
           if (!baseUrl || !model) {
             throw new RsmError(
               'INVALID_USAGE',

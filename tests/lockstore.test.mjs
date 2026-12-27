@@ -426,3 +426,68 @@ test('lockstore: adoptSkills is strictly read-only, skips tracked/dotdirs on --a
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('lockstore: applySkill refuses corrupted audit verdict and post-staging quarantine tampering (modified, added, deleted files)', () => {
+  const base = makeTempDir();
+  try {
+    const home = path.join(base, 'home');
+    const pkg = makeSkillPackage(base, 'pkg-tamper', {
+      name: 'tamper-guard',
+      files: { 'note.txt': 'original\n' },
+    });
+
+    // Case 1: Corrupted audit verdict in .audits/<name>-<digest>.md is rejected cleanly
+    const staged1 = stageSource(home, { source: pkg });
+    const auditsDir = path.join(home, '.audits');
+    fs.mkdirSync(auditsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(auditsDir, `tamper-guard-${staged1.digest}.md`),
+      `---\nskill: tamper-guard\ndigest: ${staged1.digest}\nverdict: CORRUPTED\nstaticBlockCount: 0\n---\n`
+    );
+    assert.throws(
+      () => applySkill(home, 'tamper-guard', { commit: staged1.digest }),
+      (err) => err instanceof RsmError && err.code === 'INVALID_VERDICT' && err.exitCode === 1
+    );
+    assert.equal(fs.existsSync(path.join(home, 'skills', 'tamper-guard')), false);
+    assert.equal(readLock(home).skills['tamper-guard'], undefined);
+
+    // Record valid PASS audit
+    recordAudit(home, 'tamper-guard', { content: 'VERDICT: PASS\n- Clean\n' });
+    const qFilesDir = path.join(home, '.quarantine', 'tamper-guard', 'files');
+
+    // Case 2: Post-staging modification in quarantine refused with QUARANTINE_TAMPERED
+    fs.writeFileSync(path.join(qFilesDir, 'note.txt'), 'injected payload\n');
+    assert.throws(
+      () => applySkill(home, 'tamper-guard', { commit: staged1.digest }),
+      (err) => err instanceof RsmError && err.code === 'QUARANTINE_TAMPERED' && err.exitCode === 1
+    );
+    assert.equal(fs.existsSync(path.join(home, 'skills', 'tamper-guard')), false);
+    assert.deepEqual(fs.readdirSync(path.join(home, 'skills')), []); // temp sibling cleaned up
+
+    // Restore note.txt, then add an unexpected file in quarantine
+    fs.writeFileSync(path.join(qFilesDir, 'note.txt'), 'original\n');
+    fs.writeFileSync(path.join(qFilesDir, 'sneaky.sh'), '#!/bin/sh\necho evil\n');
+    assert.throws(
+      () => applySkill(home, 'tamper-guard', { commit: staged1.digest }),
+      (err) => err instanceof RsmError && err.code === 'QUARANTINE_TAMPERED' && err.exitCode === 1
+    );
+    assert.equal(fs.existsSync(path.join(home, 'skills', 'tamper-guard')), false);
+
+    // Remove sneaky.sh, then delete note.txt from quarantine
+    fs.rmSync(path.join(qFilesDir, 'sneaky.sh'));
+    fs.rmSync(path.join(qFilesDir, 'note.txt'));
+    assert.throws(
+      () => applySkill(home, 'tamper-guard', { commit: staged1.digest }),
+      (err) => err instanceof RsmError && err.code === 'QUARANTINE_TAMPERED' && err.exitCode === 1
+    );
+    assert.equal(fs.existsSync(path.join(home, 'skills', 'tamper-guard')), false);
+
+    // Restoring exact original content allows clean apply
+    fs.writeFileSync(path.join(qFilesDir, 'note.txt'), 'original\n');
+    const applied = applySkill(home, 'tamper-guard', { commit: staged1.digest });
+    assert.equal(applied.commit, staged1.digest);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+

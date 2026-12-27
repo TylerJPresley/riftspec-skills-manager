@@ -552,3 +552,52 @@ test('vetter: agent-initiated printBrief, recordAudit (filePath/content, frontma
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('vetter: readAudit fails closed on corrupted/missing verdict and enforces staticBlockCount BLOCK floor; empty runner override throws INVALID_RUNNER', async () => {
+  const base = makeTempDir();
+  try {
+    const home = path.join(base, 'home');
+    const staged = stageFixtureSkill(base, home, { name: 'audit-hardening' });
+    const auditsDir = path.join(home, '.audits');
+    fs.mkdirSync(auditsDir, { recursive: true });
+    const auditPath = path.join(auditsDir, `audit-hardening-${staged.digest}.md`);
+
+    // 1. Corrupted verdict string -> INVALID_VERDICT (exit 1)
+    fs.writeFileSync(
+      auditPath,
+      `---\nskill: audit-hardening\ndigest: ${staged.digest}\nverdict: CORRUPTED\nstaticBlockCount: 0\n---\nBody\n`
+    );
+    assert.throws(
+      () => readAudit(home, 'audit-hardening', staged.digest),
+      (err) => err instanceof RsmError && err.code === 'INVALID_VERDICT' && err.exitCode === 1
+    );
+
+    // 2. Missing verdict field -> INVALID_VERDICT (exit 1)
+    fs.writeFileSync(
+      auditPath,
+      `---\nskill: audit-hardening\ndigest: ${staged.digest}\nstaticBlockCount: 0\n---\nBody\n`
+    );
+    assert.throws(
+      () => readAudit(home, 'audit-hardening', staged.digest),
+      (err) => err instanceof RsmError && err.code === 'INVALID_VERDICT' && err.exitCode === 1
+    );
+
+    // 3. Valid verdict: PASS with staticBlockCount: 2 -> readAudit enforces BLOCK floor
+    fs.writeFileSync(
+      auditPath,
+      `---\nskill: audit-hardening\ndigest: ${staged.digest}\nverdict: PASS\nstaticBlockCount: 2\n---\nBody\n`
+    );
+    const floored = readAudit(home, 'audit-hardening', staged.digest);
+    assert.equal(floored.verdict, 'BLOCK');
+
+    // 4. Empty string --runner override throws INVALID_RUNNER (exit 2) instead of falling back to saved config
+    saveConfig(home, { mode: 'cli', cli: { harness: 'claude', model: null } });
+    await assert.rejects(
+      () => vetStandalone(home, 'audit-hardening', { runner: '' }),
+      (err) => err instanceof RsmError && err.code === 'INVALID_RUNNER' && err.exitCode === 2
+    );
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+

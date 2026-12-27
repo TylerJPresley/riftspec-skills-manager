@@ -149,18 +149,18 @@ function parseInstallArgs(argv = []) {
       if (tok === '--home') {
         if (i + 1 >= argv.length) return { error: 'Missing value for --home' };
         i += 1;
-        opts.home = argv[i];
+        opts.home = argv[i].trim();
       } else {
-        opts.home = tok.slice('--home='.length);
+        opts.home = tok.slice('--home='.length).trim();
       }
       if (!opts.home) return { error: 'Missing value for --home' };
     } else if (tok === '--bin-dir' || tok.startsWith('--bin-dir=')) {
       if (tok === '--bin-dir') {
         if (i + 1 >= argv.length) return { error: 'Missing value for --bin-dir' };
         i += 1;
-        opts.binDir = argv[i];
+        opts.binDir = argv[i].trim();
       } else {
-        opts.binDir = tok.slice('--bin-dir='.length);
+        opts.binDir = tok.slice('--bin-dir='.length).trim();
       }
       if (!opts.binDir) return { error: 'Missing value for --bin-dir' };
     } else {
@@ -189,6 +189,15 @@ function getUsageText() {
     '  -h, --help         Show this help',
     '',
   ].join('\n');
+}
+
+function pathExistsLstat(targetPath) {
+  try {
+    fs.lstatSync(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function isManagedLauncher(launcherPath) {
@@ -261,7 +270,7 @@ export function runInstall(argv = [], io = {}) {
   if (opts.check) {
     const mismatches = [];
 
-    if (!fs.existsSync(launcherPath)) {
+    if (!pathExistsLstat(launcherPath)) {
       mismatches.push(`Missing launcher shim: ${launcherPath}`);
     } else {
       const st = fs.lstatSync(launcherPath);
@@ -310,7 +319,7 @@ export function runInstall(argv = [], io = {}) {
 
   // 3. --uninstall (idempotent, refuses unmarked launcher)
   if (opts.uninstall) {
-    if (fs.existsSync(launcherPath)) {
+    if (pathExistsLstat(launcherPath)) {
       if (!isManagedLauncher(launcherPath)) {
         stderr.write(
           `Error: refusing to remove unmarked file '${launcherPath}' (missing '${LAUNCHER_MARKER}' marker)\n`
@@ -331,7 +340,7 @@ export function runInstall(argv = [], io = {}) {
   }
 
   // 4. Live install (refuses unmarked launcher)
-  if (fs.existsSync(launcherPath) && !isManagedLauncher(launcherPath)) {
+  if (pathExistsLstat(launcherPath) && !isManagedLauncher(launcherPath)) {
     stderr.write(
       `Error: refusing to overwrite unmarked file '${launcherPath}' (missing '${LAUNCHER_MARKER}' marker)\n`
     );

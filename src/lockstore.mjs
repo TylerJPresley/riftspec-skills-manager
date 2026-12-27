@@ -339,8 +339,18 @@ export function applySkill(home, name, { commit, allowBlock = false, reason = nu
       1
     );
   }
+  if (audit.verdict !== 'PASS' && audit.verdict !== 'WARN' && audit.verdict !== 'BLOCK') {
+    throw new RsmError(
+      'INVALID_VERDICT',
+      `Audit verdict for '${name}' is invalid: ${JSON.stringify(audit.verdict)}`,
+      1
+    );
+  }
 
-  const isBlocked = audit.verdict === 'BLOCK' || (staged.staticScan?.blockCount ?? 0) > 0;
+  const isBlocked =
+    audit.verdict === 'BLOCK' ||
+    (audit.staticBlockCount ?? 0) > 0 ||
+    (staged.staticScan?.blockCount ?? 0) > 0;
   const trimmedReason = typeof reason === 'string' ? reason.trim().replace(/\r?\n/g, ' ') : '';
   if (isBlocked && (!allowBlock || trimmedReason.length === 0)) {
     throw new RsmError(
@@ -350,7 +360,7 @@ export function applySkill(home, name, { commit, allowBlock = false, reason = nu
     );
   }
 
-  // 2. Stage copy into temporary sibling inside <home>/skills/
+  // 2. Stage copy into temporary sibling inside <home>/skills/ and verify 100% file-hash match against stage.json
   const layout = getLayout(home);
   fs.mkdirSync(layout.skillsDir, { recursive: true });
   const tmpDir = path.join(
@@ -363,6 +373,43 @@ export function applySkill(home, name, { commit, allowBlock = false, reason = nu
     copiedFiles = copyTreeToTempComputingHashes(staged.filesDir, tmpDir, {
       forbidStageJson: true,
     });
+
+    const expectedFiles = staged.files;
+    if (!expectedFiles || typeof expectedFiles !== 'object' || Array.isArray(expectedFiles)) {
+      throw new RsmError(
+        'QUARANTINE_TAMPERED',
+        `Staged metadata for '${name}' is missing valid file hash manifest`,
+        1
+      );
+    }
+    const expectedKeys = Object.keys(expectedFiles).sort(comparePosix);
+    const copiedKeys = Object.keys(copiedFiles).sort(comparePosix);
+    let matches = expectedKeys.length === copiedKeys.length;
+    if (matches) {
+      for (let i = 0; i < expectedKeys.length; i += 1) {
+        const k = expectedKeys[i];
+        if (copiedKeys[i] !== k || copiedFiles[k] !== expectedFiles[k]) {
+          matches = false;
+          break;
+        }
+      }
+    }
+    if (matches && staged.sourceType === 'local-dir') {
+      const outer = crypto.createHash('sha256');
+      for (const rel of copiedKeys) {
+        outer.update(`${rel}\0${copiedFiles[rel]}\n`, 'utf8');
+      }
+      if (`tree-${outer.digest('hex')}` !== staged.digest) {
+        matches = false;
+      }
+    }
+    if (!matches) {
+      throw new RsmError(
+        'QUARANTINE_TAMPERED',
+        `Quarantine files for '${name}' do not match staged file hashes; re-stage and re-vet before applying`,
+        1
+      );
+    }
   } catch (err) {
     fs.rmSync(tmpDir, { recursive: true, force: true });
     throw err;

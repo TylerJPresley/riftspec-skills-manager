@@ -173,6 +173,18 @@ test('distribution: unmarked <binDir>/rsm is refused on BOTH install and --unins
     const rUninst = invokeInstall(['--uninstall'], { RSM_HOME: home });
     assert.equal(rUninst.code, 1);
     assert.equal(fs.existsSync(foreignBinary), true);
+
+    // P2-1: Dangling (broken) symlink at <binDir>/rsm is ALSO refused on install, check, and uninstall
+    fs.rmSync(foreignBinary);
+    fs.symlinkSync(path.join(base, 'nonexistent-target'), foreignBinary);
+    assert.equal(invokeInstall([], { RSM_HOME: home }).code, 1);
+    assert.equal(fs.lstatSync(foreignBinary).isSymbolicLink(), true);
+    assert.equal(invokeInstall(['--check'], { RSM_HOME: home }).code, 1);
+    assert.equal(invokeInstall(['--uninstall'], { RSM_HOME: home }).code, 1);
+    assert.equal(fs.lstatSync(foreignBinary).isSymbolicLink(), true);
+
+    // P2-2: Whitespace-only --home rejected with exit 2
+    assert.equal(invokeInstall(['--home', '   ']).code, 2);
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }

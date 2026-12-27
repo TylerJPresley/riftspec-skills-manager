@@ -454,3 +454,79 @@ test('cli: piped stdout (stdin.isTTY && !stdout.isTTY) exits 2 and interactive U
   }
 });
 
+test('cli: regression guards for empty --record/--runner, harness switch model/customArgs reset, --show/--detect conflicts, and io.cwd', async () => {
+  const base = makeTempDir();
+  try {
+    const home = path.join(base, 'home');
+    const fakeBin = path.join(base, 'bin');
+    const markerFile = path.join(base, 'runner-spawned.flag');
+    makeFakeExecutable(
+      fakeBin,
+      'claude',
+      `const fs = require('node:fs'); fs.writeFileSync(${JSON.stringify(markerFile)}, 'spawned'); process.stdout.write('VERDICT: PASS\\n');`
+    );
+
+    const env = { RSM_HOME: home, PATH: fakeBin, CI: '1' };
+
+    // Save claude config with model + customArgs
+    const { saveConfig } = await import('../src/vetter.mjs');
+    saveConfig(home, {
+      mode: 'cli',
+      cli: { harness: 'claude', model: 'claude-sonnet-4', customArgs: ['--print', '--tools', ''] },
+    });
+
+    // Stage a skill using relative path via io.cwd (P2-2)
+    const subCwd = path.join(base, 'work-cwd');
+    makeSkillPackage(subCwd, 'rel-pkg', { name: 'rel-skill' });
+    const mStage = createMockIo({ isTTY: false, env });
+    mStage.io.cwd = subCwd;
+    const stageCode = await runCli(['stage', './rel-pkg', '--json'], mStage.io);
+    assert.equal(stageCode, 0);
+    assert.equal(JSON.parse(mStage.getStdout()).data.name, 'rel-skill');
+
+    // P1-3: --record="" and --runner="" MUST exit 2 with ZERO runner spawns
+    const mEmptyRec = createMockIo({ isTTY: false, env });
+    assert.equal(await runCli(['vet', 'rel-skill', '--record=', '--json'], mEmptyRec.io), 2);
+    assert.equal(fs.existsSync(markerFile), false);
+
+    const mConflictRec = createMockIo({ isTTY: false, env });
+    assert.equal(await runCli(['vet', 'rel-skill', '--print-brief', '--record=', '--json'], mConflictRec.io), 2);
+    assert.equal(fs.existsSync(markerFile), false);
+
+    const mEmptyRunner = createMockIo({ isTTY: false, env });
+    assert.equal(await runCli(['vet', 'rel-skill', '--runner=', '--json'], mEmptyRunner.io), 2);
+    assert.equal(JSON.parse(mEmptyRunner.getStdout()).error.code, 'INVALID_RUNNER');
+    assert.equal(fs.existsSync(markerFile), false);
+
+    // Sibling empty-string flag: --backup="" exits 2 (never falls back to latest)
+    const mEmptyBackup = createMockIo({ isTTY: false, env });
+    assert.equal(await runCli(['rollback', 'rel-skill', '--backup=', '--json'], mEmptyBackup.io), 2);
+
+    // P1-5: --show combined with write flags or --detect exits 2 without mutating config
+    const mShowMut = createMockIo({ isTTY: false, env });
+    assert.equal(
+      await runCli(['config', '--show', '--mode', 'cli', '--harness', 'codex', '--json'], mShowMut.io),
+      2
+    );
+    assert.equal(loadConfig(home).cli.harness, 'claude');
+
+    const mShowDetect = createMockIo({ isTTY: false, env });
+    assert.equal(await runCli(['config', '--show', '--detect', '--json'], mShowDetect.io), 2);
+
+    const mDetectWrite = createMockIo({ isTTY: false, env });
+    assert.equal(await runCli(['config', '--detect', '--mode', 'cli', '--harness', 'codex', '--json'], mDetectWrite.io), 2);
+    assert.equal(loadConfig(home).cli.harness, 'claude');
+
+    // P1-4: Switching harness resets previous model & customArgs unless explicitly passed
+    const mSwitch = createMockIo({ isTTY: false, env });
+    assert.equal(await runCli(['config', '--mode', 'cli', '--harness', 'codex', '--json'], mSwitch.io), 0);
+    const switched = loadConfig(home);
+    assert.equal(switched.cli.harness, 'codex');
+    assert.equal(switched.cli.model, null);
+    assert.equal(switched.cli.customArgs, null);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+

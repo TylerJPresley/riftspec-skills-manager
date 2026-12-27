@@ -678,7 +678,7 @@ function invokeCliRunner(cliConfig, brief, { timeoutMs = DEFAULT_TIMEOUT_MS, env
 }
 
 function resolveRunnerSpec(config, runnerOverride) {
-  if (!runnerOverride) {
+  if (runnerOverride === null || runnerOverride === undefined) {
     if (!config) {
       throw new RsmError(
         'RUNNER_NOT_CONFIGURED',
@@ -1019,6 +1019,25 @@ export function readAudit(home, name, digest) {
     );
   }
 
+  if (!Object.prototype.hasOwnProperty.call(VERDICT_RANK, frontmatter.verdict)) {
+    throw new RsmError(
+      'INVALID_VERDICT',
+      `Audit file ${auditRelPath(name, digest)} has invalid or missing verdict: ${JSON.stringify(frontmatter.verdict)}`,
+      1
+    );
+  }
+
+  const staticBlockCount = Number.parseInt(frontmatter.staticBlockCount ?? '0', 10);
+  const staticWarnCount = Number.parseInt(frontmatter.staticWarnCount ?? '0', 10);
+  if (Number.isNaN(staticBlockCount) || staticBlockCount < 0) {
+    throw new RsmError(
+      'INVALID_VERDICT',
+      `Audit file ${auditRelPath(name, digest)} has invalid staticBlockCount: ${JSON.stringify(frontmatter.staticBlockCount)}`,
+      1
+    );
+  }
+  const effectiveVerdict = enforceStaticBlockFloor(frontmatter.verdict, staticBlockCount);
+
   let overrideReason = null;
   let overrideTimestamp = null;
   const overrideIdx = body.lastIndexOf('## Override Approved');
@@ -1034,13 +1053,13 @@ export function readAudit(home, name, digest) {
     skill: frontmatter.skill,
     digest: frontmatter.digest,
     source: frontmatter.source ?? null,
-    verdict: frontmatter.verdict,
+    verdict: effectiveVerdict,
     modelVerdict: frontmatter.modelVerdict ?? frontmatter.verdict,
     runner: frontmatter.runner ?? null,
     isolationLevel: frontmatter.isolationLevel ?? null,
     timestamp: frontmatter.timestamp ?? null,
-    staticBlockCount: Number.parseInt(frontmatter.staticBlockCount ?? '0', 10),
-    staticWarnCount: Number.parseInt(frontmatter.staticWarnCount ?? '0', 10),
+    staticBlockCount,
+    staticWarnCount: Number.isNaN(staticWarnCount) ? 0 : staticWarnCount,
     overrideReason,
     overrideTimestamp,
     auditFile: auditRelPath(name, digest),
