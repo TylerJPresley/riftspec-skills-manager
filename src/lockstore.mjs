@@ -772,7 +772,7 @@ export function adoptSkills(home, { names = [], all = false, source = null, subp
         ? validateSubpath(legacy.subpath)
         : '.';
     const provCommit = !hasExplicitSource && legacy
-      ? legacy.commit || legacy.sha || null
+      ? legacy.commit || legacy.pinnedCommit || legacy.sha || null
       : null;
 
     let sourceType;

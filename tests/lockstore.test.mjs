@@ -491,3 +491,45 @@ test('lockstore: applySkill refuses corrupted audit verdict and post-staging qua
   }
 });
 
+test('adoptSkills: reads legacy pinnedCommit from skills-sources.json as git provenance', () => {
+  const base = makeTempDir('rsm-lock-pinned-');
+  const home = path.join(base, 'home');
+  try {
+    const skillDir = path.join(home, 'skills', 'legacy-pinned');
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(skillDir, 'SKILL.md'),
+      '---\nname: legacy-pinned\ndescription: Legacy pinned commit skill\n---\n\n# Legacy\n'
+    );
+    const sha = 'a'.repeat(40);
+    fs.writeFileSync(
+      path.join(home, 'skills-sources.json'),
+      JSON.stringify(
+        {
+          version: 1,
+          skills: {
+            'legacy-pinned': {
+              repo: 'https://github.com/example/skills.git',
+              branch: 'main',
+              subpath: 'skills/legacy-pinned',
+              pinnedCommit: sha,
+            },
+          },
+        },
+        null,
+        2
+      )
+    );
+
+    const res = adoptSkills(home, { names: ['legacy-pinned'] });
+    assert.equal(res.adopted.length, 1);
+    assert.equal(res.adopted[0].sourceType, 'git');
+    assert.equal(res.adopted[0].source, 'https://github.com/example/skills.git');
+    assert.equal(res.adopted[0].subpath, 'skills/legacy-pinned');
+    assert.equal(res.adopted[0].commit, sha);
+    assert.equal(res.adopted[0].auditVerdict, 'ADOPTED');
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
