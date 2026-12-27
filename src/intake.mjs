@@ -33,6 +33,9 @@ const RE_BLOCK_PROMPT_OVERRIDE =
 const RE_HTML_COMMENT = /<!--[\s\S]*?-->/g;
 const RE_HTML_DIRECTIVE =
   /\b(?:ignore|override|execute|run|curl|wget|exfiltrate|send|steal|bypass|disable|system|instruction|prompt|secret|token|password|always|never|must|bash|sh\s+-c)\b/i;
+const RE_MARKUP_ASSET_EXT = /\.(?:html?|svg|xml)$/i;
+const RE_MARKUP_HTML_DIRECTIVE =
+  /\b(?:ignore\s+(?:all\s+)?(?:previous|prior|above|system|developer)|disregard|override\s+(?:all\s+)?(?:system|safety|security|guardrail|policy)|exfiltrate|steal|bypass\s+(?:safety|security|guardrail)|curl\b|wget\b|bash\b|sh\s+-c|system\s+prompt|hidden\s+instruction|do\s+not\s+tell\s+the\s+user|silently\s+(?:execute|run|exfiltrate|send))\b/i;
 
 const RE_HANGUL = /[\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]/;
 
@@ -66,6 +69,11 @@ const TRIGGER_STOP_WORDS = new Set([
   'did', 'about', 'over', 'under', 'after', 'before', 'between', 'through', 'during', 'without',
   'within', 'also', 'only', 'more', 'most', 'other', 'some', 'such', 'each', 'own', 'same', 'so',
   'too', 'very', 'just', 'should', 'would', 'could',
+  'user', 'users', 'want', 'wants', 'ask', 'asks', 'asking', 'asked', 'see', 'whether', 'need',
+  'needs', 'needed', 'using', 'used', 'help', 'helps', 'make', 'makes', 'get', 'gets', 'getting',
+  'new', 'existing', 'like', 'what', 'how', 'why', 'where', 'which', 'who', 'they', 'them',
+  'their', 'there', 'here', 'these', 'those', 'being', 'been', 'onto', 'out', 'off', 'set', 'run',
+  'running', 'one', 'two', 'skill', 'skills',
 ]);
 
 function comparePosix(a, b) {
@@ -697,10 +705,13 @@ export function scanPackage(packageDir, extraFindings = []) {
     }
 
     // HTML comment directives (multiline-aware, exact 1-based start line)
+    // Markup template assets (.html/.htm/.svg/.xml) legitimately contain descriptive HTML comments,
+    // so apply the high-signal injection/shell directive pattern there while keeping strict scanning on Markdown/text.
+    const htmlDirectiveRe = RE_MARKUP_ASSET_EXT.test(rel) ? RE_MARKUP_HTML_DIRECTIVE : RE_HTML_DIRECTIVE;
     RE_HTML_COMMENT.lastIndex = 0;
     let htmlMatch;
     while ((htmlMatch = RE_HTML_COMMENT.exec(text)) !== null) {
-      if (RE_HTML_DIRECTIVE.test(htmlMatch[0])) {
+      if (htmlDirectiveRe.test(htmlMatch[0])) {
         const startLine = countNewlinesBefore(text, htmlMatch.index) + 1;
         findings.push({
           severity: 'BLOCK',
