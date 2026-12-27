@@ -63,8 +63,33 @@ Follow these five steps in strict order:
    rsm apply <name> --commit <digest> --allow-block --reason "<owner-reason>" --json
    ```
 
+## Auditing Already-Installed Skills (Read-Only)
+
+Use `rsm audit` to scan and blindly review already-installed skills under `~/.agents/skills/` strictly read-only—never copying into quarantine, never mutating active skill files, and never auto-adopting unmanaged skills:
+
+- **Fast deterministic static scan (zero model/network calls, zero `.audits/` writes):**
+  ```bash
+  rsm audit --all --static-only --json
+  ```
+- **Standalone non-executing blind model audit (persists `.audits/<name>-<digest>.md`; updates `skills-lock.json` audit metadata only for already-tracked unmodified skills):**
+  ```bash
+  rsm audit <name> --json
+  rsm audit --all --json
+  ```
+- **Agent-initiated blind audit for a single installed skill (zero nested CLI):**
+  1. Export the nonce-delimited untrusted-data review brief:
+     ```bash
+     rsm audit <name> --print-brief
+     ```
+  2. Spawn a **fresh, read-only / toolless blind subagent** with ONLY that exact brief and zero builder narrative.
+  3. Record the blind subagent's report against the skill's canonical digest:
+     ```bash
+     rsm audit <name> --record <audit.md> --json
+     ```
+
 ## Routine Lifecycle Commands
 
+- Audit installed skills (read-only): `rsm audit --all --static-only --json` / `rsm audit <name> --json`
 - Check upstream updates (read-only): `rsm check [name] --json`
 - List tracked and unmanaged skills: `rsm list --json`
 - Verify per-file SHA-256 integrity: `rsm verify [name] --json`

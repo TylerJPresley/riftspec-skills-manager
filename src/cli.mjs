@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   RsmError,
+  getLayout,
   resolveHome,
   sanitizeTerminalText,
   validateSkillName,
@@ -12,11 +13,15 @@ import {
 import { checkUpdates, isRemoteGitUrl, stageSource } from './intake.mjs';
 import {
   CLI_ADAPTERS,
+  auditInstalledStandalone,
+  auditInstalledStatic,
   detectRunners,
   getBestEffortWarning,
   loadConfig,
   printBrief,
+  printInstalledBrief,
   recordAudit,
+  recordInstalledAudit,
   saveConfig,
   vetStandalone,
 } from './vetter.mjs';
@@ -27,6 +32,7 @@ import {
   listBackups,
   listSkills,
   readLock,
+  recordAuditMetadata,
   removeSkill,
   rollbackSkill,
   verifySkills,
@@ -46,6 +52,7 @@ const BOOLEAN_FLAGS = Object.freeze({
   '-V': 'version',
   '--non-interactive': 'nonInteractive',
   '--no-vet': 'noVet',
+  '--static-only': 'staticOnly',
   '--print-brief': 'printBrief',
   '--allow-block': 'allowBlock',
   '--all': 'all',
@@ -147,6 +154,7 @@ function getUsageText() {
     '  rsm check [name]                     Read-only upstream update check',
     '  rsm stage <source>                   Stage into quarantine, scan, and diff',
     '  rsm vet <name>                       Run blind security vetting (or --print-brief / --record)',
+    '  rsm audit [name... | --all]          Read-only static scan (--static-only) or blind audit of installed skills',
     '  rsm add <source>                     Stage + vet and print exact rsm apply command (never auto-applies)',
     '  rsm apply <name> --commit <digest>   Install audited skill into active skills directory',
     '  rsm list                             List tracked and unmanaged skills',
@@ -252,6 +260,81 @@ function formatMultiplePackagesHuman(res) {
       `  - ${sanitizeTerminalText(pkg.name || '(unnamed)')}  [subpath: ${sanitizeTerminalText(pkg.subpath)}]  ${sanitizeTerminalText(pkg.description)}`
     );
   }
+  return lines.join('\n');
+}
+
+const ABORT_AUDIT_CODES = new Set([
+  'RUNNER_NOT_CONFIGURED',
+  'INVALID_RUNNER',
+  'MISSING_HTTP_MODEL',
+  'INVALID_AUDIT_INPUT',
+]);
+
+function listInstalledAuditTargets(home) {
+  const layout = getLayout(home);
+  if (!fs.existsSync(layout.skillsDir)) return [];
+  const targets = [];
+  for (const entry of fs.readdirSync(layout.skillsDir)) {
+    if (entry.startsWith('.')) continue;
+    const full = path.join(layout.skillsDir, entry);
+    try {
+      const st = fs.lstatSync(full);
+      if (st.isDirectory() || st.isSymbolicLink()) {
+        targets.push(entry);
+      }
+    } catch {
+      // Skip unreadable entry
+    }
+  }
+  targets.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return targets;
+}
+
+function summarizeAuditResults(results) {
+  let pass = 0;
+  let warn = 0;
+  let block = 0;
+  let errors = 0;
+  for (const r of results) {
+    if (r.verdict === 'PASS') pass += 1;
+    else if (r.verdict === 'WARN') warn += 1;
+    else if (r.verdict === 'BLOCK') block += 1;
+    else errors += 1;
+  }
+  return { total: results.length, pass, warn, block, errors };
+}
+
+function formatAuditResultsHuman(results, summary) {
+  const lines = [];
+  for (const item of results) {
+    if (item.verdict === 'ERROR' || item.error) {
+      lines.push(
+        `${sanitizeTerminalText(item.skill)}: ERROR [${item.error?.code ?? 'INTERNAL_ERROR'}]: ${sanitizeTerminalText(item.error?.message ?? 'Unknown error')}`
+      );
+      continue;
+    }
+    const trackedLabel = item.tracked ? 'tracked' : 'unmanaged';
+    const collisionCount = Array.isArray(item.triggerCollisions) ? item.triggerCollisions.length : 0;
+    const auditSuffix = item.auditFile ? ` audit=${item.auditFile}` : '';
+    lines.push(
+      `${sanitizeTerminalText(item.skill)}: ${item.verdict} [${item.mode}, ${trackedLabel}, ${item.verifyStatus}] (BLOCK=${item.staticBlockCount}, WARN=${item.staticWarnCount}, collisions=${collisionCount})${auditSuffix}`
+    );
+    const findings = Array.isArray(item.staticScan?.findings) ? item.staticScan.findings : [];
+    for (const f of findings) {
+      lines.push(
+        `  [${f.severity}] ${f.ruleId} ${sanitizeTerminalText(f.file)}:${f.line} — ${sanitizeTerminalText(f.excerpt)}`
+      );
+    }
+    const collisions = Array.isArray(item.triggerCollisions) ? item.triggerCollisions : [];
+    for (const c of collisions) {
+      lines.push(
+        `  - ${c.type} overlap with ${sanitizeTerminalText(c.installedSkill)} (jaccard=${c.jaccard}${c.overlapTokens.length ? `: ${c.overlapTokens.join(', ')}` : ''})`
+      );
+    }
+  }
+  lines.push(
+    `Audit Summary: total=${summary.total}, PASS=${summary.pass}, WARN=${summary.warn}, BLOCK=${summary.block}, ERROR=${summary.errors}`
+  );
   return lines.join('\n');
 }
 
@@ -467,7 +550,180 @@ async function interactiveStageVetAndApprove(home, source, { subpath = null }, p
   );
 }
 
-async function interactiveManageMenu(home, prompter, stdout) {
+async function interactiveAuditMenu(home, prompter, stdout, env) {
+  while (true) {
+    stdout.write(
+      [
+        '',
+        'Audit Installed Skills',
+        '1. Fast static scan (all installed skills)',
+        '2. Full blind model audit (single skill)',
+        '3. Full blind model audit (all installed skills)',
+        '0. Back',
+        '',
+      ].join('\n')
+    );
+    const choice = await prompter.ask('Choose audit mode: ');
+    if (choice === null) return;
+    const c = choice.trim().toLowerCase();
+    if (c === '' || c === '0' || c === 'q') return;
+
+    if (c !== '1' && c !== '2' && c !== '3') {
+      stdout.write('Invalid choice.\n');
+      continue;
+    }
+
+    const targets = listInstalledAuditTargets(home);
+    if (targets.length === 0) {
+      stdout.write('No installed skills found to audit.\n');
+      continue;
+    }
+
+    if (c === '1') {
+      const results = [];
+      for (const target of targets) {
+        try {
+          const res = auditInstalledStatic(home, target, {
+            installedSkillsProvider: getInstalledSkillsMetadata,
+          });
+          results.push({
+            ...res,
+            lockUpdated: false,
+            lockUpdateReason: 'static-only',
+            error: null,
+          });
+        } catch (err) {
+          results.push({
+            skill: target,
+            verdict: 'ERROR',
+            mode: 'static-only',
+            staticOnly: true,
+            auditFile: null,
+            lockUpdated: false,
+            lockUpdateReason: null,
+            warning: null,
+            error: {
+              code: err instanceof RsmError ? err.code : 'INTERNAL_ERROR',
+              message: sanitizeTerminalText(err?.message || String(err)),
+            },
+          });
+        }
+      }
+      const summary = summarizeAuditResults(results);
+      stdout.write(`${formatAuditResultsHuman(results, summary)}\n`);
+      continue;
+    }
+
+    if (c === '2') {
+      targets.forEach((name, idx) => {
+        stdout.write(`  ${idx + 1}. ${sanitizeTerminalText(name)}\n`);
+      });
+      const pick = await prompter.ask('Select skill number or name (blank cancels): ');
+      if (pick === null) return;
+      const trimmed = pick.trim();
+      if (!trimmed) continue;
+
+      let selected;
+      if (/^\d+$/.test(trimmed)) {
+        const idx = Number(trimmed) - 1;
+        if (idx < 0 || idx >= targets.length) {
+          stdout.write('Invalid selection.\n');
+          continue;
+        }
+        selected = targets[idx];
+      } else {
+        selected = trimmed;
+      }
+
+      try {
+        const res = await auditInstalledStandalone(home, selected, {
+          env,
+          pathEnv: env.PATH,
+          installedSkillsProvider: getInstalledSkillsMetadata,
+        });
+        if (res.warning) {
+          stdout.write(`${res.warning}\n`);
+        }
+        const meta = recordAuditMetadata(home, selected, {
+          auditFile: res.auditFile,
+          auditVerdict: res.verdict,
+          expectedDigest: res.digest,
+        });
+        const item = {
+          ...res,
+          lockUpdated: meta.updated,
+          lockUpdateReason: meta.reason,
+          error: null,
+        };
+        const summary = summarizeAuditResults([item]);
+        stdout.write(`${formatAuditResultsHuman([item], summary)}\n`);
+        stdout.write(
+          `Lock metadata: ${meta.updated ? 'updated' : `unchanged (${meta.reason})`}\n`
+        );
+      } catch (err) {
+        const code = err instanceof RsmError ? err.code : 'INTERNAL_ERROR';
+        stdout.write(`Error [${code}]: ${sanitizeTerminalText(err?.message || String(err))}\n`);
+      }
+      continue;
+    }
+
+    if (c === '3') {
+      const results = [];
+      let emittedWarning = false;
+      let aborted = false;
+      for (const target of targets) {
+        try {
+          const res = await auditInstalledStandalone(home, target, {
+            env,
+            pathEnv: env.PATH,
+            installedSkillsProvider: getInstalledSkillsMetadata,
+          });
+          if (res.warning && !emittedWarning) {
+            stdout.write(`${res.warning}\n`);
+            emittedWarning = true;
+          }
+          const meta = recordAuditMetadata(home, target, {
+            auditFile: res.auditFile,
+            auditVerdict: res.verdict,
+            expectedDigest: res.digest,
+          });
+          results.push({
+            ...res,
+            lockUpdated: meta.updated,
+            lockUpdateReason: meta.reason,
+            error: null,
+          });
+        } catch (err) {
+          if (err instanceof RsmError && ABORT_AUDIT_CODES.has(err.code)) {
+            stdout.write(`Error [${err.code}]: ${sanitizeTerminalText(err.message)}\n`);
+            aborted = true;
+            break;
+          }
+          results.push({
+            skill: target,
+            verdict: 'ERROR',
+            mode: 'standalone',
+            staticOnly: false,
+            auditFile: null,
+            lockUpdated: false,
+            lockUpdateReason: null,
+            warning: null,
+            error: {
+              code: err instanceof RsmError ? err.code : 'INTERNAL_ERROR',
+              message: sanitizeTerminalText(err?.message || String(err)),
+            },
+          });
+        }
+      }
+      if (!aborted) {
+        const summary = summarizeAuditResults(results);
+        stdout.write(`${formatAuditResultsHuman(results, summary)}\n`);
+      }
+    }
+  }
+}
+
+async function interactiveManageMenu(home, prompter, stdout, env) {
   while (true) {
     stdout.write(
       [
@@ -475,9 +731,10 @@ async function interactiveManageMenu(home, prompter, stdout) {
         'Manage Skills',
         '1. List tracked and unmanaged skills',
         '2. Verify integrity',
-        '3. Adopt existing unmanaged skills',
-        '4. Rollback a skill',
-        '5. Remove a skill',
+        '3. Audit installed skills',
+        '4. Adopt existing unmanaged skills',
+        '5. Rollback a skill',
+        '6. Remove a skill',
         '0. Back',
         '',
       ].join('\n')
@@ -499,9 +756,11 @@ async function interactiveManageMenu(home, prompter, stdout) {
           stdout.write(`  - ${r.name}: ${r.status}\n`);
         }
       } else if (c === '3') {
+        await interactiveAuditMenu(home, prompter, stdout, env);
+      } else if (c === '4') {
         const res = adoptSkills(home, { all: true });
         stdout.write(`Adopted ${res.adopted.length} skill(s); skipped ${res.skipped.length} already-tracked.\n`);
-      } else if (c === '4') {
+      } else if (c === '5') {
         const name = await prompter.ask('Skill name to rollback: ');
         if (!name || !name.trim()) continue;
         const backups = listBackups(home, name.trim());
@@ -512,7 +771,7 @@ async function interactiveManageMenu(home, prompter, stdout) {
         stdout.write(`Available backups: ${backups.join(', ')}\n`);
         const rb = rollbackSkill(home, name.trim());
         stdout.write(`Rolled back ${rb.name} to ${rb.restoredBackup}\n`);
-      } else if (c === '5') {
+      } else if (c === '6') {
         const name = await prompter.ask('Skill name to remove: ');
         if (!name || !name.trim()) continue;
         const rem = removeSkill(home, name.trim());
@@ -599,7 +858,7 @@ async function runInteractiveMenu(home, { stdin, stdout, env, cwd }) {
             env
           );
         } else if (c === '3') {
-          await interactiveManageMenu(home, prompter, stdout);
+          await interactiveManageMenu(home, prompter, stdout, env);
         } else if (c === '4') {
           await interactiveConfigureRunner(home, prompter, stdout, env);
         } else {
@@ -873,6 +1132,206 @@ export async function runCli(argv = [], io = {}) {
         }
         emitSuccess('vet', auditRes, human, { json, stdout });
         return 0;
+      }
+
+      case 'audit': {
+        const hasRecord = flags.record !== undefined;
+        const hasRunner = flags.runner !== undefined;
+        if (!flags.all && args.length === 0) {
+          throw new RsmError(
+            'INVALID_USAGE',
+            'Usage: rsm audit [name... | --all] [--static-only] [--runner <r>] [--print-brief] [--record <file>] [--json]',
+            2
+          );
+        }
+        if (flags.all && args.length > 0) {
+          throw new RsmError('INVALID_USAGE', 'Cannot combine explicit skill names with --all', 2);
+        }
+        if (flags.printBrief && hasRecord) {
+          throw new RsmError('INVALID_USAGE', 'Cannot combine --print-brief and --record', 2);
+        }
+        if (flags.printBrief && flags.staticOnly) {
+          throw new RsmError('INVALID_USAGE', 'Cannot combine --print-brief and --static-only', 2);
+        }
+        if (hasRecord && flags.staticOnly) {
+          throw new RsmError('INVALID_USAGE', 'Cannot combine --record and --static-only', 2);
+        }
+        if ((flags.staticOnly || flags.printBrief || hasRecord) && hasRunner) {
+          throw new RsmError(
+            'INVALID_USAGE',
+            'Cannot combine --runner with --static-only, --print-brief, or --record',
+            2
+          );
+        }
+        if (hasRecord && flags.record.trim().length === 0) {
+          throw new RsmError('INVALID_USAGE', 'Flag --record requires a non-empty audit file path', 2);
+        }
+        if (hasRunner && flags.runner.trim().length === 0) {
+          throw new RsmError('INVALID_RUNNER', 'Flag --runner must not be empty', 2);
+        }
+        if ((flags.printBrief || hasRecord) && (flags.all || args.length !== 1)) {
+          throw new RsmError(
+            'INVALID_USAGE',
+            'Flags --print-brief and --record require exactly one explicit skill name',
+            2
+          );
+        }
+
+        let targets;
+        if (flags.all) {
+          targets = listInstalledAuditTargets(home);
+        } else {
+          const seen = new Set();
+          targets = [];
+          for (const rawName of args) {
+            validateSkillName(rawName);
+            if (!seen.has(rawName)) {
+              seen.add(rawName);
+              targets.push(rawName);
+            }
+          }
+        }
+
+        if (flags.printBrief) {
+          const briefObj = printInstalledBrief(home, targets[0], {
+            installedSkillsProvider: getInstalledSkillsMetadata,
+          });
+          if (json) {
+            writeJson(stdout, {
+              ok: true,
+              command: 'audit',
+              brief: briefObj.brief,
+              data: briefObj,
+            });
+          } else {
+            stdout.write(briefObj.brief);
+          }
+          return 0;
+        }
+
+        const mode = flags.staticOnly ? 'static-only' : hasRecord ? 'record' : 'standalone';
+        const staticOnly = mode === 'static-only';
+
+        if (targets.length === 0) {
+          const emptyData = {
+            mode,
+            staticOnly,
+            summary: { total: 0, pass: 0, warn: 0, block: 0, errors: 0 },
+            results: [],
+          };
+          emitSuccess('audit', emptyData, 'No installed skills found to audit.', { json, stdout });
+          return 0;
+        }
+
+        const results = [];
+        let emittedWarning = false;
+
+        for (const target of targets) {
+          try {
+            if (mode === 'static-only') {
+              const res = auditInstalledStatic(home, target, {
+                installedSkillsProvider: getInstalledSkillsMetadata,
+              });
+              results.push({
+                ...res,
+                lockUpdated: false,
+                lockUpdateReason: 'static-only',
+                error: null,
+              });
+            } else if (mode === 'record') {
+              const res = recordInstalledAudit(home, target, {
+                filePath: path.resolve(cwd, flags.record),
+                installedSkillsProvider: getInstalledSkillsMetadata,
+              });
+              const meta = recordAuditMetadata(home, target, {
+                auditFile: res.auditFile,
+                auditVerdict: res.verdict,
+                expectedDigest: res.digest,
+              });
+              results.push({
+                ...res,
+                lockUpdated: meta.updated,
+                lockUpdateReason: meta.reason,
+                error: null,
+              });
+            } else {
+              const res = await auditInstalledStandalone(home, target, {
+                runner: hasRunner ? flags.runner : null,
+                timeoutMs: timeoutMs ?? null,
+                env,
+                pathEnv: env.PATH,
+                installedSkillsProvider: getInstalledSkillsMetadata,
+              });
+              if (res.warning && !json && !emittedWarning) {
+                stderr.write(`${res.warning}\n`);
+                emittedWarning = true;
+              }
+              const meta = recordAuditMetadata(home, target, {
+                auditFile: res.auditFile,
+                auditVerdict: res.verdict,
+                expectedDigest: res.digest,
+              });
+              results.push({
+                ...res,
+                lockUpdated: meta.updated,
+                lockUpdateReason: meta.reason,
+                error: null,
+              });
+            }
+          } catch (err) {
+            if (err instanceof RsmError && ABORT_AUDIT_CODES.has(err.code)) {
+              throw err;
+            }
+            results.push({
+              skill: target,
+              verdict: 'ERROR',
+              mode,
+              staticOnly,
+              auditFile: null,
+              lockUpdated: false,
+              lockUpdateReason: null,
+              warning: null,
+              error: {
+                code: err instanceof RsmError ? err.code : 'INTERNAL_ERROR',
+                message: sanitizeTerminalText(err?.message || String(err)),
+              },
+            });
+          }
+        }
+
+        const summary = summarizeAuditResults(results);
+        const data = { mode, staticOnly, summary, results };
+        const human = formatAuditResultsHuman(results, summary);
+
+        if (summary.block === 0 && summary.errors === 0) {
+          emitSuccess('audit', data, human, { json, stdout });
+          return 0;
+        }
+
+        const errCode =
+          summary.block > 0
+            ? 'AUDIT_BLOCKED'
+            : results.length === 1 && results[0].error
+              ? results[0].error.code
+              : 'AUDIT_FAILED';
+        const errMsg =
+          summary.block > 0
+            ? 'One or more audited skills returned BLOCK'
+            : results.length === 1 && results[0].error
+              ? results[0].error.message
+              : 'One or more installed skills failed to audit';
+
+        if (json) {
+          writeJson(stdout, {
+            ok: false,
+            command: 'audit',
+            error: { code: errCode, message: errMsg },
+            data,
+          });
+        } else {
+          stdout.write(`${human}\n`);
+        }
+        return 1;
       }
 
       case 'add': {
