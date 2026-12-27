@@ -1,0 +1,19 @@
+{
+  "name": "riftspec-skills-manager",
+  "version": "0.1.0",
+  "description": "Local-first, model-powered Skills Manager (rsm) for vetting, commit-pinning, verifying, updating, and rolling back personal AI agent skills.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "rsm": "./bin/rsm.mjs"
+  },
+  "scripts": {
+    "gate": "node gate.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "install-local": "node scripts/install.mjs",
+    "install-check": "node scripts/install.mjs --check"
+  }
+}
