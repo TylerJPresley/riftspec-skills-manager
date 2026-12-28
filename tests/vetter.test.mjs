@@ -805,3 +805,92 @@ test('vetter: printInstalledBrief, recordInstalledAudit, auditInstalledStandalon
   }
 });
 
+
+test('vetter: async CLI runner keeps event loop unblocked (setInterval ticks) and aborts cleanly via AbortSignal with zero leaked temp cwd', async () => {
+  const base = makeTempDir();
+  try {
+    const home = path.join(base, 'home');
+    const fakeBin = path.join(base, 'bin');
+
+    // Slow fake CLI runner (220ms) that reads stdin and prints PASS
+    makeFakeExecutable(
+      fakeBin,
+      'pi',
+      [
+        'let buf = "";',
+        'process.stdin.on("data", (c) => { buf += c; });',
+        'process.stdin.on("end", () => {',
+        '  setTimeout(() => { process.stdout.write("VERDICT: PASS\\n- Async clean\\n"); }, 220);',
+        '});',
+      ].join('\n')
+    );
+
+    // Very slow runner (10s) for abort test: records its own rsm-vet-cwd-* path so we verify exact cleanup
+    const childCwdMarker = path.join(base, 'child-cwd.txt');
+    makeFakeExecutable(
+      fakeBin,
+      'claude',
+      [
+        `require("node:fs").writeFileSync(${JSON.stringify(childCwdMarker)}, process.cwd());`,
+        'setTimeout(() => { process.stdout.write("VERDICT: PASS\\n"); }, 10000);',
+      ].join('\n')
+    );
+
+    saveConfig(home, { mode: 'cli', cli: { harness: 'pi', model: null } });
+    stageFixtureSkill(base, home, { name: 'async-skill' });
+
+    // 1. Event loop MUST tick multiple times while CLI subprocess runs
+    let ticks = 0;
+    const timer = setInterval(() => {
+      ticks += 1;
+    }, 30);
+    let res;
+    try {
+      res = await vetStandalone(home, 'async-skill', {
+        pathEnv: fakeBin,
+        env: { PATH: fakeBin },
+      });
+    } finally {
+      clearInterval(timer);
+    }
+    assert.equal(res.verdict, 'PASS');
+    assert.ok(ticks >= 3, `expected >= 3 event-loop ticks during async CLI run, got ${ticks}`);
+
+    // 2. AbortSignal cancels in-flight CLI subprocess promptly and cleans up its exact rsm-vet-cwd-* temp dir
+    const installedDir = path.join(home, 'skills', 'abort-skill');
+    fs.mkdirSync(installedDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(installedDir, 'SKILL.md'),
+      '---\nname: abort-skill\ndescription: Abort test skill\n---\nBody\n'
+    );
+    const ac = new AbortController();
+    const start = Date.now();
+    const pollAbort = setInterval(() => {
+      if (fs.existsSync(childCwdMarker)) {
+        clearInterval(pollAbort);
+        ac.abort(new Error('user cancelled'));
+      }
+    }, 10);
+    try {
+      await assert.rejects(
+        () =>
+          auditInstalledStandalone(home, 'abort-skill', {
+            runner: 'cli:claude',
+            pathEnv: fakeBin,
+            env: { PATH: fakeBin },
+            signal: ac.signal,
+          }),
+        (err) => err instanceof RsmError && err.code === 'RUNNER_FAILED'
+      );
+    } finally {
+      clearInterval(pollAbort);
+    }
+    const elapsed = Date.now() - start;
+    assert.ok(elapsed < 2500, `expected prompt abort (<2500ms), took ${elapsed}ms`);
+    const capturedCwd = fs.readFileSync(childCwdMarker, 'utf8').trim();
+    assert.match(path.basename(capturedCwd), /^rsm-vet-cwd-/);
+    assert.equal(fs.existsSync(capturedCwd), false, `leaked temp cwd: ${capturedCwd}`);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

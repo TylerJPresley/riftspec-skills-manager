@@ -761,3 +761,60 @@ test('tui: line-fallback rejects pending select, input, and withSpinner with Tui
   );
   sess3.exit();
 });
+
+test('tui: withSpinner animates frames with elapsed seconds, live setMessage/setLines/pushLine tail-windowing, and aborts progress.signal on Ctrl+C', async () => {
+  const tty = makeRawTty(60, 12);
+  const sig = new EventEmitter();
+  const sess = createTuiSession({
+    stdin: tty.stdin,
+    stdout: tty.stdout,
+    env: { TERM: 'xterm-256color' },
+    isTTY: true,
+    signalTarget: sig,
+  });
+  sess.enter();
+  try {
+    let sawSignal = null;
+    await sess.withSpinner({ breadcrumb: 'Audit', message: 'Starting...' }, async (progress) => {
+      assert.equal(typeof progress.setMessage, 'function');
+      assert.equal(typeof progress.setLines, 'function');
+      assert.equal(typeof progress.pushLine, 'function');
+      assert.equal(progress.signal.aborted, false);
+      sawSignal = progress.signal;
+
+      progress.setMessage('[1/10] Auditing alpha...');
+      progress.setLines([
+        'Completed (1/10): PASS 1 · WARN 0 · BLOCK 0 · ERROR 0',
+        ...Array.from({ length: 15 }, (_, i) => `  [PASS] skill-${i + 1}`),
+      ]);
+      progress.pushLine('  [WARN] skill-16');
+      await new Promise((r) => setTimeout(r, 180));
+    });
+    assert.equal(sawSignal.aborted, false);
+
+    const frames = tty.getFrames();
+    assert.ok(frames.length >= 3, `expected >= 3 spinner frames, got ${frames.length}`);
+    for (const frame of frames) {
+      const lines = frame.split('\r\n');
+      assert.ok(lines.length <= 12, `spinner frame exceeded 12 rows: ${lines.length}`);
+      for (const line of lines) {
+        assert.ok(visibleLength(line) <= 60, `spinner line exceeded 60 cols: ${stripAnsi(line)}`);
+      }
+    }
+    const plain = stripAnsi(tty.getOutput());
+    assert.match(plain, /\[1\/10\] Auditing alpha\.\.\. \(\d+s\)/);
+    assert.match(plain, /\[WARN\] skill-16/);
+
+    // Ctrl+C must immediately abort progress.signal before rejecting with TuiInterruptError(130)
+    let capturedSignal = null;
+    const pAbort = sess.withSpinner({ breadcrumb: 'Audit', message: 'Running...' }, (progress) => {
+      capturedSignal = progress.signal;
+      return new Promise(() => {});
+    });
+    tty.stdin.write('\x03');
+    await assert.rejects(pAbort, (err) => err instanceof TuiInterruptError && err.exitCode === 130);
+    assert.equal(capturedSignal.aborted, true);
+  } finally {
+    sess.exit();
+  }
+});

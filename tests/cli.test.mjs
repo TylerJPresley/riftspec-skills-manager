@@ -1225,3 +1225,61 @@ test('cli: first-run invalid HTTP URL / apiKeyEnv displays actionable error clea
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('cli: full-screen Manage Skills -> Audit -> blind-all renders live [1/2] / [2/2] progress, animated frames, and completed badges', async () => {
+  const base = makeTempDir();
+  try {
+    const home = path.join(base, 'home');
+    const fakeBin = path.join(base, 'bin');
+    makeFakeExecutable(
+      fakeBin,
+      'pi',
+      [
+        'process.stdin.resume();',
+        'process.stdin.on("end", () => {',
+        '  setTimeout(() => { process.stdout.write("VERDICT: PASS\\n- Clean\\n"); }, 120);',
+        '});',
+      ].join('\n')
+    );
+
+    const { saveConfig } = await import('../src/vetter.mjs');
+    saveConfig(home, { mode: 'cli', cli: { harness: 'pi', model: null } });
+
+    for (const skillName of ['alpha-audit', 'beta-audit']) {
+      const dir = path.join(home, 'skills', skillName);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'SKILL.md'),
+        `---\nname: ${skillName}\ndescription: Audit progress test ${skillName}\n---\nBody\n`
+      );
+    }
+
+    const m = createRawTtyIo({ RSM_HOME: home, PATH: fakeBin }, { columns: 90, rows: 24 });
+    const p = runCli([], m.io);
+    let pos = await m.waitFor('Add Skills');
+    m.io.stdin.write('3'); // Manage Skills
+    pos = await m.waitFor('Audit installed skills', pos);
+    m.io.stdin.write('3'); // Audit installed skills
+    pos = await m.waitFor('Full blind model audit (all installed skills)', pos);
+    m.io.stdin.write('3'); // blind-all
+    pos = await m.waitFor('Audit Summary: total=2, PASS=2', pos, 5000);
+    m.io.stdin.write('\r'); // dismiss results
+    pos = await m.waitFor('Fast static scan', pos);
+    m.io.stdin.write('q');
+    pos = await m.waitFor('Manage Skills', pos);
+    m.io.stdin.write('q');
+    pos = await m.waitFor('Add Skills', pos);
+    m.io.stdin.write('q');
+    assert.equal(await p, 0);
+
+    const out = m.getStdout();
+    assert.match(out, /\[1\/2\] Auditing alpha-audit\.\.\./);
+    assert.match(out, /\[2\/2\] Auditing beta-audit\.\.\./);
+    assert.match(out, /Completed \(1\/2\): PASS 1/);
+    assert.match(out, /\[PASS\] alpha-audit/);
+    // Verify spinner actually animated beyond frame 0 (⠙ or ⠹)
+    assert.match(out, /[⠙⠹⠸⠼⠴⠦⠧⠇⠏]/);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

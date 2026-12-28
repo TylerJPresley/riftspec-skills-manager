@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -211,12 +211,30 @@ function findExecutableOnPath(binary, pathEnv) {
   return null;
 }
 
+function combineTimeoutAndSignal(timeoutMs, signal) {
+  const tSig = AbortSignal.timeout(timeoutMs);
+  if (!signal) return tSig;
+  if (typeof AbortSignal.any === 'function') {
+    return AbortSignal.any([tSig, signal]);
+  }
+  const ac = new AbortController();
+  if (signal.aborted) {
+    ac.abort(signal.reason);
+    return ac.signal;
+  }
+  const onAbort = (src) => ac.abort(src.reason);
+  signal.addEventListener('abort', () => onAbort(signal), { once: true });
+  tSig.addEventListener('abort', () => onAbort(tSig), { once: true });
+  return ac.signal;
+}
+
 export async function detectRunners({
   pathEnv = process.env.PATH,
   httpBaseUrl = null,
   httpTimeoutMs = DEFAULT_HTTP_PROBE_TIMEOUT_MS,
   apiKeyEnv = null,
   env = process.env,
+  signal = null,
 } = {}) {
   const results = [];
 
@@ -246,7 +264,7 @@ export async function detectRunners({
       const res = await fetch(`${normalized}/v1/models`, {
         method: 'GET',
         headers,
-        signal: AbortSignal.timeout(httpTimeoutMs ?? DEFAULT_HTTP_PROBE_TIMEOUT_MS),
+        signal: combineTimeoutAndSignal(httpTimeoutMs ?? DEFAULT_HTTP_PROBE_TIMEOUT_MS, signal),
       });
       if (res.ok) {
         const json = await res.json();
@@ -530,13 +548,17 @@ export async function invokeHttpRunner(httpConfig, brief, options = {}) {
     ],
   };
 
+  if (options.signal?.aborted) {
+    throw new RsmError('RUNNER_FAILED', 'HTTP runner request aborted', 1);
+  }
+
   let res;
   try {
     res = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: 'POST',
       headers,
       body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: combineTimeoutAndSignal(timeoutMs, options.signal ?? null),
     });
   } catch (err) {
     throw new RsmError('RUNNER_FAILED', `HTTP runner request failed: ${err?.message || err}`, 1);
@@ -621,7 +643,11 @@ function buildSanitizedCliEnv(adapter, sourceEnv, pathEnv) {
   return env;
 }
 
-function invokeCliRunner(cliConfig, brief, { timeoutMs = DEFAULT_TIMEOUT_MS, env = process.env, pathEnv = null } = {}) {
+async function invokeCliRunner(
+  cliConfig,
+  brief,
+  { timeoutMs = DEFAULT_TIMEOUT_MS, env = process.env, pathEnv = null, signal = null } = {}
+) {
   const harness = cliConfig?.harness;
   const adapter = Object.prototype.hasOwnProperty.call(CLI_ADAPTERS, harness) ? CLI_ADAPTERS[harness] : null;
   if (!adapter) {
@@ -634,41 +660,176 @@ function invokeCliRunner(cliConfig, brief, { timeoutMs = DEFAULT_TIMEOUT_MS, env
     throw new RsmError('RUNNER_FAILED', `CLI harness '${harness}' executable not found on PATH`, 1);
   }
 
+  if (signal?.aborted) {
+    throw new RsmError('RUNNER_FAILED', `CLI runner '${harness}' aborted`, 1);
+  }
+
   const { args, input } = buildCliInvocationArgs(adapter, cliConfig, brief);
   const cleanEnv = buildSanitizedCliEnv(adapter, env, effectivePath);
+  const effectiveTimeoutMs = timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const emptyCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'rsm-vet-cwd-'));
 
   try {
-    const res = spawnSync(binaryPath, args, {
-      cwd: emptyCwd,
-      env: cleanEnv,
-      shell: false,
-      encoding: 'utf8',
-      input,
-      timeout: timeoutMs ?? DEFAULT_TIMEOUT_MS,
-      maxBuffer: MAX_CLI_BUFFER,
+    const stdoutText = await new Promise((resolve, reject) => {
+      const child = spawn(binaryPath, args, {
+        cwd: emptyCwd,
+        env: cleanEnv,
+        shell: false,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+
+      const stdoutChunks = [];
+      const stderrChunks = [];
+      let stdoutBytes = 0;
+      let stderrBytes = 0;
+      let timedOut = false;
+      let aborted = false;
+      let bufferExceeded = false;
+      let settled = false;
+      let killFallbackTimer = null;
+
+      const terminateChild = () => {
+        try {
+          if (child.exitCode === null && child.signalCode === null) {
+            child.kill('SIGTERM');
+            if (!killFallbackTimer) {
+              killFallbackTimer = setTimeout(() => {
+                try {
+                  if (child.exitCode === null && child.signalCode === null) {
+                    child.kill('SIGKILL');
+                  }
+                } catch {
+                  // Ignore already-exited child
+                }
+              }, 1500);
+              if (typeof killFallbackTimer.unref === 'function') {
+                killFallbackTimer.unref();
+              }
+            }
+          }
+        } catch {
+          // Ignore kill errors
+        }
+      };
+
+      const timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        terminateChild();
+      }, effectiveTimeoutMs);
+      if (typeof timeoutTimer.unref === 'function') {
+        timeoutTimer.unref();
+      }
+
+      const onAbort = () => {
+        aborted = true;
+        terminateChild();
+      };
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+        } else {
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+      }
+
+      const cleanup = () => {
+        clearTimeout(timeoutTimer);
+        if (killFallbackTimer) {
+          clearTimeout(killFallbackTimer);
+          killFallbackTimer = null;
+        }
+        if (signal) {
+          signal.removeEventListener('abort', onAbort);
+        }
+      };
+
+      const finish = (fn, arg) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        fn(arg);
+      };
+
+      child.on('error', (err) => {
+        finish(
+          reject,
+          new RsmError('RUNNER_FAILED', `CLI runner '${harness}' failed to spawn: ${err.message}`, 1)
+        );
+      });
+
+      child.stdout.on('data', (chunk) => {
+        stdoutBytes += chunk.length;
+        if (stdoutBytes > MAX_CLI_BUFFER) {
+          bufferExceeded = true;
+          terminateChild();
+          return;
+        }
+        stdoutChunks.push(chunk);
+      });
+
+      child.stderr.on('data', (chunk) => {
+        stderrBytes += chunk.length;
+        if (stderrBytes > MAX_CLI_BUFFER) {
+          bufferExceeded = true;
+          terminateChild();
+          return;
+        }
+        stderrChunks.push(chunk);
+      });
+
+      child.stdin.on('error', () => {
+        // Ignore EPIPE / ERR_STREAM_DESTROYED if child exits before reading all stdin
+      });
+      if (input !== undefined) {
+        child.stdin.end(input, 'utf8');
+      } else {
+        child.stdin.end();
+      }
+
+      child.on('close', (code, termSignal) => {
+        if (aborted) {
+          finish(reject, new RsmError('RUNNER_FAILED', `CLI runner '${harness}' aborted`, 1));
+          return;
+        }
+        if (timedOut) {
+          finish(
+            reject,
+            new RsmError('RUNNER_FAILED', `CLI runner '${harness}' timed out after ${effectiveTimeoutMs}ms`, 1)
+          );
+          return;
+        }
+        if (bufferExceeded) {
+          finish(
+            reject,
+            new RsmError('RUNNER_FAILED', `CLI runner '${harness}' exceeded maxBuffer (${MAX_CLI_BUFFER} bytes)`, 1)
+          );
+          return;
+        }
+        if (termSignal) {
+          finish(
+            reject,
+            new RsmError('RUNNER_FAILED', `CLI runner '${harness}' terminated by signal ${termSignal}`, 1)
+          );
+          return;
+        }
+        if (code !== 0) {
+          const stderr = Buffer.concat(stderrChunks).toString('utf8').trim();
+          finish(
+            reject,
+            new RsmError(
+              'RUNNER_FAILED',
+              `CLI runner '${harness}' exited with status ${code}${stderr ? `: ${stderr}` : ''}`,
+              1
+            )
+          );
+          return;
+        }
+        finish(resolve, Buffer.concat(stdoutChunks).toString('utf8'));
+      });
     });
 
-    if (res.error) {
-      const msg = res.error.code === 'ETIMEDOUT'
-        ? `CLI runner '${harness}' timed out after ${timeoutMs}ms`
-        : `CLI runner '${harness}' failed to spawn: ${res.error.message}`;
-      throw new RsmError('RUNNER_FAILED', msg, 1);
-    }
-    if (res.signal) {
-      throw new RsmError('RUNNER_FAILED', `CLI runner '${harness}' terminated by signal ${res.signal}`, 1);
-    }
-    if (res.status !== 0) {
-      const stderr = (res.stderr || '').trim();
-      throw new RsmError(
-        'RUNNER_FAILED',
-        `CLI runner '${harness}' exited with status ${res.status}${stderr ? `: ${stderr}` : ''}`,
-        1
-      );
-    }
-
     return {
-      output: res.stdout || '',
+      output: stdoutText,
       runner: `cli:${harness}${cliConfig.model ? `#${cliConfig.model}` : ''}`,
       isolationLevel: adapter.isolationLevel,
       warning: adapter.isolationLevel === 'cli-best-effort' ? getBestEffortWarning(harness) : null,
@@ -880,7 +1041,7 @@ function writeCanonicalAudit(home, { staged, verdict, modelVerdict, runner, isol
 export async function vetStandalone(
   home,
   name,
-  { runner = null, timeoutMs = null, env = process.env, pathEnv = null } = {}
+  { runner = null, timeoutMs = null, env = process.env, pathEnv = null, signal = null } = {}
 ) {
   validateSkillName(name);
   const staged = readStagedPackage(home, name);
@@ -895,8 +1056,17 @@ export async function vetStandalone(
 
   const runRes =
     spec.mode === 'http'
-      ? await invokeHttpRunner(spec.http, briefObj.brief, { timeoutMs: effectiveTimeoutMs, env })
-      : invokeCliRunner(spec.cli, briefObj.brief, { timeoutMs: effectiveTimeoutMs, env, pathEnv });
+      ? await invokeHttpRunner(spec.http, briefObj.brief, {
+          timeoutMs: effectiveTimeoutMs,
+          env,
+          signal,
+        })
+      : await invokeCliRunner(spec.cli, briefObj.brief, {
+          timeoutMs: effectiveTimeoutMs,
+          env,
+          pathEnv,
+          signal,
+        });
 
   const modelVerdict = parseVerdict(runRes.output);
   const verdict = enforceStaticBlockFloor(modelVerdict, staged.staticScan?.blockCount ?? 0);
@@ -1082,6 +1252,7 @@ export async function auditInstalledStandalone(
     env = process.env,
     pathEnv = null,
     installedSkillsProvider = null,
+    signal = null,
   } = {}
 ) {
   const snapshot = inspectInstalledSkill(home, name, { installedSkillsProvider });
@@ -1092,8 +1263,17 @@ export async function auditInstalledStandalone(
 
   const runRes =
     spec.mode === 'http'
-      ? await invokeHttpRunner(spec.http, briefObj.brief, { timeoutMs: effectiveTimeoutMs, env })
-      : invokeCliRunner(spec.cli, briefObj.brief, { timeoutMs: effectiveTimeoutMs, env, pathEnv });
+      ? await invokeHttpRunner(spec.http, briefObj.brief, {
+          timeoutMs: effectiveTimeoutMs,
+          env,
+          signal,
+        })
+      : await invokeCliRunner(spec.cli, briefObj.brief, {
+          timeoutMs: effectiveTimeoutMs,
+          env,
+          pathEnv,
+          signal,
+        });
 
   const modelVerdict = parseVerdict(runRes.output);
   const verdict = enforceStaticBlockFloor(modelVerdict, snapshot.staticScan?.blockCount ?? 0);

@@ -994,17 +994,47 @@ export function createTuiSession({
   }
 
   async function withSpinner({ breadcrumb = '', message = 'Working...' } = {}, asyncFn) {
-    const cleanMsg = sanitizeTerminalText(message);
+    const ac = new AbortController();
+    let currentMessage = sanitizeTerminalText(message);
+    let progressLines = [];
+    let active = true;
+
     if (!fullScreen) {
-      stdout.write(`${cleanMsg}\n`);
+      stdout.write(`${currentMessage}\n`);
+      const progress = {
+        signal: ac.signal,
+        setMessage(msg) {
+          if (!active) return;
+          currentMessage = sanitizeTerminalText(String(msg ?? ''));
+          stdout.write(`${currentMessage}\n`);
+        },
+        setLines(lines) {
+          if (!active) return;
+          progressLines = splitSanitizedLines(lines);
+        },
+        pushLine(line) {
+          if (!active) return;
+          const parts = splitSanitizedLines(line);
+          progressLines.push(...parts);
+          for (const part of parts) {
+            stdout.write(`${part}\n`);
+          }
+        },
+      };
+
       let rejectInterrupt;
       const interruptPromise = new Promise((_, reject) => {
         rejectInterrupt = reject;
       });
-      activeAbort = (err) => rejectInterrupt(err);
+      activeAbort = (err) => {
+        if (!ac.signal.aborted) {
+          ac.abort(err);
+        }
+        rejectInterrupt(err);
+      };
       let fnPromise;
       try {
-        fnPromise = Promise.resolve(asyncFn());
+        fnPromise = Promise.resolve(asyncFn(progress));
       } catch (err) {
         fnPromise = Promise.reject(err);
       }
@@ -1014,6 +1044,7 @@ export function createTuiSession({
         fnPromise.catch(() => {});
         throw err;
       } finally {
+        active = false;
         activeAbort = null;
       }
     }
@@ -1023,17 +1054,29 @@ export function createTuiSession({
       ? ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
       : ['|', '/', '-', '\\'];
     let frameIdx = 0;
+    const startedAt = Date.now();
 
     const render = () => {
+      if (!active) return;
       const chrome = buildChrome({
         breadcrumb,
         footerHint: 'Working…  ·  Ctrl+C Cancel',
         reserveIndicator: false,
       });
+      const elapsedSec = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
       const glyph = colorOn ? palette.cyan(frames[frameIdx]) : frames[frameIdx];
+      const headerLine = `${glyph} ${currentMessage} ${palette.dim(`(${elapsedSec}s)`)}`;
+      const maxProgress = Math.max(0, chrome.bodyHeight - 1);
+      const visibleProgress =
+        maxProgress === 0
+          ? []
+          : progressLines.length <= maxProgress
+            ? progressLines
+            : progressLines.slice(-maxProgress);
+
       writeFrame({
         headerLines: chrome.headerLines,
-        bodyLines: [`${glyph} ${cleanMsg}`],
+        bodyLines: [headerLine, ...visibleProgress],
         indicatorLine: null,
         bottomRule: chrome.bottomRule,
         footerLine: chrome.footerLine,
@@ -1042,8 +1085,27 @@ export function createTuiSession({
       });
     };
 
+    const progress = {
+      signal: ac.signal,
+      setMessage(msg) {
+        if (!active) return;
+        currentMessage = sanitizeTerminalText(String(msg ?? ''));
+        render();
+      },
+      setLines(lines) {
+        if (!active) return;
+        progressLines = splitSanitizedLines(lines);
+        render();
+      },
+      pushLine(line) {
+        if (!active) return;
+        progressLines.push(...splitSanitizedLines(line));
+        render();
+      },
+    };
+
     currentRender = render;
-    // Render frame 0 synchronously before running asyncFn (covers sync spawnSync calls)
+    // Render frame 0 synchronously before running asyncFn
     render();
 
     activeSpinnerTimer = setInterval(() => {
@@ -1059,17 +1121,24 @@ export function createTuiSession({
       rejectInterrupt = reject;
     });
 
-    activeAbort = (err) => rejectInterrupt(err);
+    const triggerInterrupt = (err) => {
+      if (!ac.signal.aborted) {
+        ac.abort(err);
+      }
+      rejectInterrupt(err);
+    };
+
+    activeAbort = triggerInterrupt;
     activeKeypressHandler = (str, key) => {
       if (isCtrlC(str, key)) {
-        rejectInterrupt(new TuiInterruptError('SIGINT', 130));
+        triggerInterrupt(new TuiInterruptError('SIGINT', 130));
       }
     };
     stdin.on('keypress', activeKeypressHandler);
 
     let fnPromise;
     try {
-      fnPromise = Promise.resolve(asyncFn());
+      fnPromise = Promise.resolve(asyncFn(progress));
     } catch (err) {
       fnPromise = Promise.reject(err);
     }
@@ -1081,6 +1150,7 @@ export function createTuiSession({
       fnPromise.catch(() => {});
       throw err;
     } finally {
+      active = false;
       clearSpinnerTimer();
       detachWidgetListeners();
     }

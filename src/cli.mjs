@@ -417,7 +417,7 @@ async function interactiveConfigureRunner(home, tui, env) {
 
     const detected = await tui.withSpinner(
       { breadcrumb: flowBreadcrumb, message: 'Detecting local vetting runners...' },
-      () => detectRunners({ pathEnv: env.PATH, env })
+      (progress) => detectRunners({ pathEnv: env.PATH, env, signal: progress.signal })
     );
     const availableCli = detected.filter((r) => r.mode === 'cli' && r.available);
     if (availableCli.length === 0) {
@@ -461,7 +461,8 @@ async function interactiveConfigureRunner(home, tui, env) {
 
       const probe = await tui.withSpinner(
         { breadcrumb: 'Configure Model › Local API', message: `Probing ${baseUrl}/v1/models...` },
-        () => detectRunners({ pathEnv: '', httpBaseUrl: baseUrl, env })
+        (progress) =>
+          detectRunners({ pathEnv: '', httpBaseUrl: baseUrl, env, signal: progress.signal })
       );
       const httpProbe = probe.find((r) => r.id === 'http');
       const probedModels =
@@ -643,7 +644,8 @@ async function interactiveStageVetAndApprove(
 
   const audit = await tui.withSpinner(
     { breadcrumb: `${flowLabel} › Vet`, message: `Running blind model vet for ${staged.name}...` },
-    () => vetStandalone(home, staged.name, { env, pathEnv: env.PATH })
+    (progress) =>
+      vetStandalone(home, staged.name, { env, pathEnv: env.PATH, signal: progress.signal })
   );
 
   const auditDetails = [];
@@ -730,11 +732,19 @@ async function interactiveAuditMenu(home, tui, env) {
       const results = await tui.withSpinner(
         {
           breadcrumb: 'Audit Installed Skills',
-          message: `Scanning ${targets.length} installed skill(s)...`,
+          message: `[1/${targets.length}] Scanning ${targets[0]}...`,
         },
-        async () => {
+        async (progress) => {
           const out = [];
-          for (const target of targets) {
+          const recentLines = [];
+          for (let idx = 0; idx < targets.length; idx += 1) {
+            if (progress.signal.aborted) break;
+            const target = targets[idx];
+            if (idx > 0) {
+              progress.setMessage(`[${idx + 1}/${targets.length}] Scanning ${target}...`);
+            }
+            await new Promise((r) => setImmediate(r));
+            if (progress.signal.aborted) break;
             try {
               const res = auditInstalledStatic(home, target, {
                 installedSkillsProvider: getInstalledSkillsMetadata,
@@ -745,6 +755,7 @@ async function interactiveAuditMenu(home, tui, env) {
                 lockUpdateReason: 'static-only',
                 error: null,
               });
+              recentLines.push(`  [${res.verdict}] ${sanitizeTerminalText(target)}`);
             } catch (err) {
               out.push({
                 skill: target,
@@ -760,7 +771,11 @@ async function interactiveAuditMenu(home, tui, env) {
                   message: sanitizeTerminalText(err?.message || String(err)),
                 },
               });
+              recentLines.push(`  [ERROR] ${sanitizeTerminalText(target)}`);
             }
+            const s = summarizeAuditResults(out);
+            const summaryLine = `Completed (${out.length}/${targets.length}): PASS ${s.pass} · WARN ${s.warn} · BLOCK ${s.block} · ERROR ${s.errors}`;
+            progress.setLines([summaryLine, ...recentLines.slice(-12)]);
           }
           return out;
         }
@@ -787,11 +802,12 @@ async function interactiveAuditMenu(home, tui, env) {
       try {
         const res = await tui.withSpinner(
           { breadcrumb: 'Audit Installed Skills', message: `Auditing ${selected}...` },
-          () =>
+          (progress) =>
             auditInstalledStandalone(home, selected, {
               env,
               pathEnv: env.PATH,
               installedSkillsProvider: getInstalledSkillsMetadata,
+              signal: progress.signal,
             })
         );
         const meta = recordAuditMetadata(home, selected, {
@@ -834,15 +850,22 @@ async function interactiveAuditMenu(home, tui, env) {
       await tui.withSpinner(
         {
           breadcrumb: 'Audit Installed Skills',
-          message: `Auditing ${targets.length} installed skill(s)...`,
+          message: `[1/${targets.length}] Auditing ${targets[0]}...`,
         },
-        async () => {
-          for (const target of targets) {
+        async (progress) => {
+          const recentLines = [];
+          for (let idx = 0; idx < targets.length; idx += 1) {
+            if (progress.signal.aborted) break;
+            const target = targets[idx];
+            if (idx > 0) {
+              progress.setMessage(`[${idx + 1}/${targets.length}] Auditing ${target}...`);
+            }
             try {
               const res = await auditInstalledStandalone(home, target, {
                 env,
                 pathEnv: env.PATH,
                 installedSkillsProvider: getInstalledSkillsMetadata,
+                signal: progress.signal,
               });
               if (res.warning && !emittedWarning) {
                 warnings.push(res.warning);
@@ -859,8 +882,12 @@ async function interactiveAuditMenu(home, tui, env) {
                 lockUpdateReason: meta.reason,
                 error: null,
               });
+              recentLines.push(`  [${res.verdict}] ${sanitizeTerminalText(target)}`);
             } catch (err) {
-              if (err instanceof TuiInterruptError) throw err;
+              if (progress.signal.aborted || err instanceof TuiInterruptError) {
+                if (err instanceof TuiInterruptError) throw err;
+                break;
+              }
               if (err instanceof RsmError && ABORT_AUDIT_CODES.has(err.code)) {
                 abortError = `Error [${err.code}]: ${sanitizeTerminalText(err.message)}`;
                 break;
@@ -879,7 +906,11 @@ async function interactiveAuditMenu(home, tui, env) {
                   message: sanitizeTerminalText(err?.message || String(err)),
                 },
               });
+              recentLines.push(`  [ERROR] ${sanitizeTerminalText(target)}`);
             }
+            const s = summarizeAuditResults(results);
+            const summaryLine = `Completed (${results.length}/${targets.length}): PASS ${s.pass} · WARN ${s.warn} · BLOCK ${s.block} · ERROR ${s.errors}`;
+            progress.setLines([summaryLine, ...recentLines.slice(-12)]);
           }
         }
       );
