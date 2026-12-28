@@ -11,12 +11,15 @@ import * as vetterModule from '../src/vetter.mjs';
 import {
   CLI_ADAPTERS,
   DEFAULT_MAX_CHUNK_BYTES,
+  DEFAULT_TIMEOUT_MS,
+  MIN_ADAPTIVE_SPLIT_BYTES,
   appendOverrideReason,
   auditInstalledStandalone,
   buildBlindBrief,
   buildBlindBriefChunks,
   detectRunners,
   invokeHttpRunner,
+  isContextOverflowError,
   loadConfig,
   normalizeHttpBaseUrl,
   parseVerdict,
@@ -50,7 +53,13 @@ function startLoopbackServer(handler) {
       resolve({
         server,
         url: `http://127.0.0.1:${addr.port}`,
-        close: () => new Promise((res) => server.close(() => res())),
+        close: () =>
+          new Promise((res) => {
+            if (typeof server.closeAllConnections === 'function') {
+              server.closeAllConnections();
+            }
+            server.close(() => res());
+          }),
       });
     });
   });
@@ -1134,6 +1143,273 @@ test('vetter: multi-chunk vetStandalone and auditInstalledStandalone aggregate v
       (err) => err instanceof RsmError && err.code === 'INVALID_VERDICT' && /backend 503 overloaded/.test(err.message)
     );
   } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('vetter: hermetic pi isolation flags, timeoutMs=0 (no wall-clock kill with immediate AbortSignal), and saveConfig timeoutMs=0', async () => {
+  assert.equal(DEFAULT_TIMEOUT_MS, 300_000);
+  assert.equal(MIN_ADAPTIVE_SPLIT_BYTES, 16_384);
+
+  // 1. Hermetic pi isolation flags
+  assert.deepEqual(CLI_ADAPTERS.pi.buildArgs(null), [
+    '--print',
+    '--no-tools',
+    '--no-session',
+    '--no-extensions',
+    '--no-mcp',
+    '--no-skills',
+    '--no-prompt-templates',
+    '--no-themes',
+    '--no-context-files',
+    '--offline',
+  ]);
+  assert.deepEqual(CLI_ADAPTERS.pi.buildArgs('local-model'), [
+    '--print',
+    '--no-tools',
+    '--no-session',
+    '--no-extensions',
+    '--no-mcp',
+    '--no-skills',
+    '--no-prompt-templates',
+    '--no-themes',
+    '--no-context-files',
+    '--offline',
+    '--model',
+    'local-model',
+  ]);
+
+  const base = makeTempDir('rsm-timeout0-');
+  const slowHttpSrv = await startLoopbackServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const delayMs = body.messages[1].content.includes('ABORT_ME') ? 5000 : 120;
+      const t = setTimeout(() => {
+        if (!res.writableEnded) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ choices: [{ message: { content: 'VERDICT: PASS\n- Slow ok\n' } }] }));
+        }
+      }, delayMs);
+      if (typeof t.unref === 'function') t.unref();
+      res.on('close', () => clearTimeout(t));
+    });
+  });
+
+  try {
+    const home = path.join(base, 'home');
+    const fakeBin = path.join(base, 'bin');
+
+    // saveConfig accepts timeoutMs: 0 and rejects negative values
+    const cfgZero = saveConfig(home, {
+      mode: 'cli',
+      timeoutMs: 0,
+      cli: { harness: 'pi', model: null },
+    });
+    assert.equal(cfgZero.timeoutMs, 0);
+    assert.equal(loadConfig(home).timeoutMs, 0);
+    assert.throws(
+      () => saveConfig(home, { mode: 'cli', timeoutMs: -5, cli: { harness: 'pi', model: null } }),
+      (err) => err instanceof RsmError && err.code === 'INVALID_CONFIG' && err.exitCode === 2
+    );
+
+    // 2. invokeHttpRunner with timeoutMs: 0 does not time out, while AbortSignal cancels immediately
+    const okHttp = await invokeHttpRunner(
+      { baseUrl: slowHttpSrv.url, model: 'test-m' },
+      'normal brief',
+      { timeoutMs: 0 }
+    );
+    assert.match(okHttp.output, /VERDICT: PASS/);
+
+    const acHttp = new AbortController();
+    setTimeout(() => acHttp.abort(new Error('ctrl-c')), 40);
+    const t0 = Date.now();
+    await assert.rejects(
+      () => invokeHttpRunner({ baseUrl: slowHttpSrv.url, model: 'test-m' }, 'ABORT_ME', { timeoutMs: 0, signal: acHttp.signal }),
+      (err) => err instanceof RsmError && err.code === 'RUNNER_FAILED'
+    );
+    assert.ok(Date.now() - t0 < 2000, 'HTTP runner with timeoutMs=0 must abort promptly on AbortSignal');
+
+    // 3. CLI runner with timeoutMs: 0 does not kill a 120ms runner, while AbortSignal cancels a 10s runner promptly
+    makeFakeExecutable(
+      fakeBin,
+      'pi',
+      [
+        'const fs = require("node:fs");',
+        'const inp = fs.readFileSync(0, "utf8");',
+        'const ms = inp.includes("ABORT_CLI") ? 10000 : 120;',
+        'setTimeout(() => { process.stdout.write("VERDICT: PASS\\n- Finished\\n"); }, ms);',
+      ].join('\n')
+    );
+
+    stageFixtureSkill(base, home, { name: 'slow-ok', body: 'Clean\n' });
+    const resCliOk = await vetStandalone(home, 'slow-ok', {
+      timeoutMs: 0,
+      pathEnv: fakeBin,
+      env: { PATH: fakeBin },
+    });
+    assert.equal(resCliOk.verdict, 'PASS');
+
+    stageFixtureSkill(base, home, { name: 'slow-abort', body: 'ABORT_CLI\n' });
+    const acCli = new AbortController();
+    setTimeout(() => acCli.abort(new Error('ctrl-c')), 50);
+    const tCli0 = Date.now();
+    await assert.rejects(
+      () =>
+        vetStandalone(home, 'slow-abort', {
+          timeoutMs: 0,
+          pathEnv: fakeBin,
+          env: { PATH: fakeBin },
+          signal: acCli.signal,
+        }),
+      (err) => err instanceof RsmError && err.code === 'RUNNER_FAILED'
+    );
+    assert.ok(Date.now() - tCli0 < 2500, 'CLI runner with timeoutMs=0 must abort promptly on AbortSignal');
+  } finally {
+    await slowHttpSrv.close();
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('vetter: adaptive split-on-overflow starts full-skill, bisects on HTTP 413 and empty CLI stdout, learns working ceiling, aggregates fail-closed, and stops at floor', async () => {
+  // 1. isContextOverflowError detection
+  assert.equal(isContextOverflowError(new RsmError('RUNNER_FAILED', 'HTTP runner returned status 413', 1, { status: 413 })), true);
+  assert.equal(isContextOverflowError(new RsmError('RUNNER_FAILED', 'maximum context length exceeded', 1)), true);
+  assert.equal(isContextOverflowError(new RsmError('INVALID_VERDICT', 'Empty runner output; missing top-level VERDICT line', 1)), true);
+  assert.equal(isContextOverflowError(new RsmError('RUNNER_FAILED', 'CLI runner exited with status 1: boom', 1)), false);
+
+  // 2. Default buildBlindBriefChunks with omitted maxChunkBytes sends full >200KB skill in 1 prompt
+  const hugePkg = {
+    name: 'huge-full',
+    digest: 'b'.repeat(40),
+    source: 'local',
+    subpath: '.',
+    description: 'Large skill',
+    staticScan: { highCount: 0, warnCount: 0, findings: [] },
+  };
+  const hugeFiles = [
+    { relPath: 'SKILL.md', sha256: '1'.repeat(64), isBinary: false, byteLength: 220_000, content: 'x'.repeat(220_000) },
+  ];
+  const fullDefault = buildBlindBriefChunks(hugePkg, hugeFiles);
+  assert.equal(fullDefault.length, 1, 'default buildBlindBriefChunks must start with 1 full-skill chunk');
+
+  const base = makeTempDir('rsm-adaptive-');
+  const httpPayloadSizes = [];
+  const httpSrv = await startLoopbackServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const prompt = body.messages[1].content;
+      const fileBytes = Buffer.byteLength(prompt, 'utf8');
+      httpPayloadSizes.push(fileBytes);
+      // Reject prompts over threshold with HTTP 413 (800-byte limit for small test, 25KB limit for default-floor test)
+      const limit = prompt.includes('Skill: http-default-floor') ? 25_000 : 3_200;
+      if (fileBytes > limit) {
+        res.writeHead(413, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'payload_too_large' }));
+        return;
+      }
+      const verdict = prompt.includes('WARN_MARKER') ? 'VERDICT: WARN\n- Warn segment\n' : 'VERDICT: PASS\n- Clean segment\n';
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { content: verdict } }] }));
+    });
+  });
+
+  try {
+    const home = path.join(base, 'home');
+    const fakeBin = path.join(base, 'bin');
+
+    // 3. HTTP 413 adaptive split with small minSplitBytes (256) and 800-byte file budget -> learns ceiling & aggregates PASS + WARN -> WARN
+    const pkgSmallHttp = path.join(base, 'pkg-http-small');
+    fs.mkdirSync(pkgSmallHttp, { recursive: true });
+    fs.writeFileSync(path.join(pkgSmallHttp, 'SKILL.md'), '---\nname: http-small\ndescription: Adaptive HTTP small\n---\n' + 'a'.repeat(500) + '\n');
+    fs.writeFileSync(path.join(pkgSmallHttp, 'f1.txt'), 'b'.repeat(500) + '\n');
+    fs.writeFileSync(path.join(pkgSmallHttp, 'f2.txt'), 'WARN_MARKER ' + 'c'.repeat(500) + '\n');
+    fs.writeFileSync(path.join(pkgSmallHttp, 'f3.txt'), 'd'.repeat(500) + '\n');
+    stageSource(home, { source: pkgSmallHttp });
+
+    saveConfig(home, { mode: 'http', http: { baseUrl: httpSrv.url, model: 'local-m' } });
+    const httpProgress = [];
+    const resHttpSmall = await vetStandalone(home, 'http-small', {
+      minSplitBytes: 256,
+      onProgress: (ev) => httpProgress.push(ev),
+    });
+    assert.equal(resHttpSmall.verdict, 'WARN');
+    assert.ok(resHttpSmall.chunkCount >= 3, `expected >= 3 learned chunks, got ${resHttpSmall.chunkCount}`);
+    assert.ok(httpProgress.some((e) => e.chunkTotal > 1));
+    assert.ok(resHttpSmall.reportBody.startsWith('VERDICT: WARN'));
+
+    // 4. HTTP 413 adaptive split with DEFAULT MIN_ADAPTIVE_SPLIT_BYTES (16_384) on a 45KB skill
+    const pkgDefaultHttp = path.join(base, 'pkg-http-default');
+    fs.mkdirSync(pkgDefaultHttp, { recursive: true });
+    fs.writeFileSync(path.join(pkgDefaultHttp, 'SKILL.md'), '---\nname: http-default-floor\ndescription: Default floor test\n---\nHeader\n');
+    fs.writeFileSync(path.join(pkgDefaultHttp, 'p1.txt'), `${'a'.repeat(100)}\n`.repeat(150)); // ~15KB
+    fs.writeFileSync(path.join(pkgDefaultHttp, 'p2.txt'), `WARN_MARKER\n${'b'.repeat(100)}\n`.repeat(150)); // ~16KB
+    fs.writeFileSync(path.join(pkgDefaultHttp, 'p3.txt'), `${'c'.repeat(100)}\n`.repeat(150)); // ~15KB
+    stageSource(home, { source: pkgDefaultHttp });
+
+    const callsBefore = httpPayloadSizes.length;
+    const resHttpDefault = await vetStandalone(home, 'http-default-floor');
+    assert.equal(resHttpDefault.verdict, 'WARN');
+    assert.ok(resHttpDefault.chunkCount >= 3);
+    // Learned working ceiling means at most 2 overflow calls total (not 1 per chunk!)
+    const defaultCalls = httpPayloadSizes.slice(callsBefore);
+    const overflowCalls = defaultCalls.filter((sz) => sz > 25_000).length;
+    assert.ok(overflowCalls <= 2, `expected ceiling to be learned quickly (<=2 overflows), saw ${overflowCalls}`);
+
+    // 5. CLI empty stdout adaptive split (returning empty stdout when prompt exceeds limit) -> aggregates PASS + BLOCK -> BLOCK
+    const cliLogFile = path.join(base, 'cli-adaptive-sizes.txt');
+    makeFakeExecutable(
+      fakeBin,
+      'pi',
+      [
+        'const fs = require("node:fs");',
+        'const inp = fs.readFileSync(0, "utf8");',
+        `fs.appendFileSync(${JSON.stringify(cliLogFile)}, String(Buffer.byteLength(inp, "utf8")) + "\\n");`,
+        'if (inp.includes("Skill: tiny-empty")) { process.stderr.write("tiny fail\\n"); process.exit(0); }',
+        'if (Buffer.byteLength(inp, "utf8") > 3200) { process.exit(0); }',
+        'if (inp.includes("BLOCK_MARKER")) { process.stdout.write("VERDICT: BLOCK\\n- Malicious segment\\n"); }',
+        'else { process.stdout.write("VERDICT: PASS\\n- Clean segment\\n"); }',
+      ].join('\n')
+    );
+
+    const instAdaptive = path.join(home, 'skills', 'cli-adaptive');
+    fs.mkdirSync(instAdaptive, { recursive: true });
+    fs.writeFileSync(path.join(instAdaptive, 'SKILL.md'), '---\nname: cli-adaptive\ndescription: CLI adaptive\n---\n' + 'a'.repeat(500) + '\n');
+    fs.writeFileSync(path.join(instAdaptive, 'm1.txt'), 'b'.repeat(500) + '\n');
+    fs.writeFileSync(path.join(instAdaptive, 'm2.txt'), 'BLOCK_MARKER ' + 'c'.repeat(500) + '\n');
+    fs.writeFileSync(path.join(instAdaptive, 'm3.txt'), 'd'.repeat(500) + '\n');
+
+    const resCliAdapt = await auditInstalledStandalone(home, 'cli-adaptive', {
+      runner: 'cli:pi',
+      pathEnv: fakeBin,
+      env: { PATH: fakeBin },
+      minSplitBytes: 256,
+    });
+    assert.equal(resCliAdapt.verdict, 'BLOCK');
+    assert.ok(resCliAdapt.chunkCount >= 3);
+    assert.ok(resCliAdapt.reportBody.startsWith('VERDICT: BLOCK'));
+
+    // 6. Tiny payload (<= MIN_ADAPTIVE_SPLIT_BYTES) returning empty stdout does NOT bisect infinitely; fails after 1 retry (2 attempts total)
+    const beforeTinyCount = fs.readFileSync(cliLogFile, 'utf8').trim().split('\n').length;
+    const instTiny = path.join(home, 'skills', 'tiny-empty');
+    fs.mkdirSync(instTiny, { recursive: true });
+    fs.writeFileSync(path.join(instTiny, 'SKILL.md'), '---\nname: tiny-empty\ndescription: Tiny\n---\nTiny\n');
+    await assert.rejects(
+      () =>
+        auditInstalledStandalone(home, 'tiny-empty', {
+          runner: 'cli:pi',
+          pathEnv: fakeBin,
+          env: { PATH: fakeBin },
+        }),
+      (err) => err instanceof RsmError && err.code === 'INVALID_VERDICT' && /tiny fail/.test(err.message)
+    );
+    const afterTinyCount = fs.readFileSync(cliLogFile, 'utf8').trim().split('\n').length;
+    assert.equal(afterTinyCount - beforeTinyCount, 2, 'tiny payload should attempt once + 1 retry (2 total), never infinite-bisect');
+  } finally {
+    await httpSrv.close();
     fs.rmSync(base, { recursive: true, force: true });
   }
 });

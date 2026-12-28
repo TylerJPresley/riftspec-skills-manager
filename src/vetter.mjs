@@ -15,15 +15,18 @@ import {
 } from './paths.mjs';
 import { inspectInstalledSkill, readStagedPackage } from './intake.mjs';
 
-const DEFAULT_TIMEOUT_MS = 120_000;
+export const DEFAULT_TIMEOUT_MS = 300_000;
 const DEFAULT_HTTP_PROBE_TIMEOUT_MS = 3_000;
 export const DEFAULT_MAX_CHUNK_BYTES = 180_000;
+export const MIN_ADAPTIVE_SPLIT_BYTES = 16_384;
 const MAX_CLI_BUFFER = 16 * 1024 * 1024;
 const VERDICT_RANK = Object.freeze({ PASS: 1, WARN: 2, BLOCK: 3 });
 const SECRET_KEY_RE = /^(?:api_?key|token|secret|password|authorization)$/i;
 const ENV_VAR_NAME_RE = /^[A-Z_][A-Z0-9_]*$/;
 const STANDALONE_VERDICT_RE =
   /^(?:#{1,6}[ \t]+)?(?:\*{2}|__|`)?VERDICT(?:\*{2}|__|`)?:(?:\*{2}|__|`)?[ \t]*(?:\*{2}|__|`)?(PASS|WARN|BLOCK)(?:\*{2}|__|`)?[ \t]*$/;
+const CONTEXT_OVERFLOW_RE =
+  /\b413\b|payload[_\s-]*too[_\s-]*large|request\s+entity\s+too\s+large|context[_\s-]*length|maximum\s+context|too\s+many\s+tokens/i;
 
 export const ISOLATION_RANK = Object.freeze({
   'toolless-http': 1,
@@ -63,6 +66,13 @@ export const CLI_ADAPTERS = Object.freeze({
       '--print',
       '--no-tools',
       '--no-session',
+      '--no-extensions',
+      '--no-mcp',
+      '--no-skills',
+      '--no-prompt-templates',
+      '--no-themes',
+      '--no-context-files',
+      '--offline',
       ...(model ? ['--model', model] : []),
     ],
     authEnvVars: Object.freeze([
@@ -215,6 +225,8 @@ function findExecutableOnPath(binary, pathEnv) {
 }
 
 function combineTimeoutAndSignal(timeoutMs, signal) {
+  const hasTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0;
+  if (!hasTimeout) return signal ?? undefined;
   const tSig = AbortSignal.timeout(timeoutMs);
   if (!signal) return tSig;
   if (typeof AbortSignal.any === 'function') {
@@ -350,8 +362,8 @@ export function saveConfig(home, config) {
   const timeoutMs = config.timeoutMs === undefined || config.timeoutMs === null
     ? DEFAULT_TIMEOUT_MS
     : Number(config.timeoutMs);
-  if (!Number.isInteger(timeoutMs) || timeoutMs <= 0) {
-    throw new RsmError('INVALID_CONFIG', `timeoutMs must be a positive integer: ${JSON.stringify(config.timeoutMs)}`, 2);
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 0) {
+    throw new RsmError('INVALID_CONFIG', `timeoutMs must be a non-negative integer (0 for unlimited): ${JSON.stringify(config.timeoutMs)}`, 2);
   }
 
   const rawCli = config.cli && typeof config.cli === 'object' ? config.cli : {};
@@ -532,19 +544,20 @@ function sliceFileEntryToBudget(f, maxChunkBytes) {
     return [
       {
         ...f,
-        displayPath: f.relPath,
+        displayPath: f.displayPath ?? f.relPath,
         payloadBytes: bodyBytes,
-        startLine: null,
-        endLine: null,
+        startLine: f.startLine ?? null,
+        endLine: f.endLine ?? null,
       },
     ];
   }
 
+  const baseLine = Number.isInteger(f.startLine) && f.startLine > 0 ? f.startLine : 1;
   const lines = body.split('\n');
   const pieces = [];
   let curLines = [];
   let curBytes = 0;
-  let sliceStart = 1;
+  let sliceStart = baseLine;
 
   const flush = (endLine) => {
     if (curLines.length === 0) return;
@@ -562,7 +575,7 @@ function sliceFileEntryToBudget(f, maxChunkBytes) {
   };
 
   for (let i = 0; i < lines.length; i += 1) {
-    const lineNum = i + 1;
+    const lineNum = baseLine + i;
     const line = lines[i];
     const lineBytes = Buffer.byteLength(line, 'utf8');
     const sepBytes = curLines.length > 0 ? 1 : 0;
@@ -593,15 +606,73 @@ function sliceFileEntryToBudget(f, maxChunkBytes) {
     curBytes += (curLines.length > 1 ? 1 : 0) + lineBytes;
   }
 
-  flush(lines.length);
+  flush(baseLine + lines.length - 1);
   return pieces;
 }
 
-export function buildBlindBriefChunks(stagedPkg, files = [], { maxChunkBytes = DEFAULT_MAX_CHUNK_BYTES } = {}) {
+function packEntriesIntoBuckets(entries, budget) {
+  if (!Number.isFinite(budget)) {
+    return [entries];
+  }
+  const pieces = [];
+  for (const entry of entries) {
+    pieces.push(...sliceFileEntryToBudget(entry, budget));
+  }
+  const buckets = [];
+  let curBucket = [];
+  let curBytes = 0;
+  for (const piece of pieces) {
+    if (curBucket.length > 0 && curBytes + piece.payloadBytes > budget) {
+      buckets.push(curBucket);
+      curBucket = [piece];
+      curBytes = piece.payloadBytes;
+    } else {
+      curBucket.push(piece);
+      curBytes += piece.payloadBytes;
+    }
+  }
+  if (curBucket.length > 0) {
+    buckets.push(curBucket);
+  }
+  return buckets.length > 0 ? buckets : [[]];
+}
+
+function selectChunkFindings(allFindings, allFilePaths, bucketEntries, isFirstChunk) {
+  return allFindings.filter((finding) => {
+    if (!allFilePaths.has(finding.file)) {
+      return isFirstChunk;
+    }
+    return bucketEntries.some((entry) => {
+      if (entry.relPath !== finding.file) return false;
+      if (entry.startLine !== null && entry.endLine !== null && Number.isInteger(finding.line)) {
+        return finding.line >= entry.startLine && finding.line <= entry.endLine;
+      }
+      return true;
+    });
+  });
+}
+
+export function isContextOverflowError(err) {
+  if (!err) return false;
+  if (err.details?.status === 413) return true;
+  const msg = String(err.message ?? '');
+  if (CONTEXT_OVERFLOW_RE.test(msg)) return true;
+  if (err.code === 'INVALID_VERDICT' && /^Empty runner output\b/i.test(msg)) {
+    return true;
+  }
+  if (err.code === 'RUNNER_FAILED' && /empty message content|empty runner output/i.test(msg)) {
+    return true;
+  }
+  return false;
+}
+
+export function buildBlindBriefChunks(stagedPkg, files = [], { maxChunkBytes = Infinity } = {}) {
   const budget =
-    Number.isFinite(Number(maxChunkBytes)) && Number(maxChunkBytes) > 0
-      ? Math.floor(Number(maxChunkBytes))
-      : DEFAULT_MAX_CHUNK_BYTES;
+    maxChunkBytes === null || maxChunkBytes === undefined || maxChunkBytes === Infinity
+      ? Infinity
+      : Number.isFinite(Number(maxChunkBytes)) && Number(maxChunkBytes) > 0
+        ? Math.floor(Number(maxChunkBytes))
+        : Infinity;
   const sortedFiles = [...files].sort((a, b) => compareLex(a.relPath, b.relPath));
 
   let totalBytes = 0;
@@ -621,27 +692,14 @@ export function buildBlindBriefChunks(stagedPkg, files = [], { maxChunkBytes = D
     ];
   }
 
-  const pieces = [];
-  for (const f of sortedFiles) {
-    pieces.push(...sliceFileEntryToBudget(f, budget));
-  }
-
-  const buckets = [];
-  let curBucket = [];
-  let curBytes = 0;
-  for (const piece of pieces) {
-    if (curBucket.length > 0 && curBytes + piece.payloadBytes > budget) {
-      buckets.push(curBucket);
-      curBucket = [piece];
-      curBytes = piece.payloadBytes;
-    } else {
-      curBucket.push(piece);
-      curBytes += piece.payloadBytes;
-    }
-  }
-  if (curBucket.length > 0) {
-    buckets.push(curBucket);
-  }
+  const initialEntries = sortedFiles.map((f) => ({
+    ...f,
+    displayPath: f.relPath,
+    payloadBytes: Buffer.byteLength(formatEntryBody(f), 'utf8'),
+    startLine: null,
+    endLine: null,
+  }));
+  const buckets = packEntriesIntoBuckets(initialEntries, budget);
 
   const allFilePaths = new Set(sortedFiles.map((f) => f.relPath));
   const allFindings = Array.isArray(stagedPkg.staticScan?.findings)
@@ -651,18 +709,7 @@ export function buildBlindBriefChunks(stagedPkg, files = [], { maxChunkBytes = D
 
   return buckets.map((bucketEntries, idx) => {
     const chunkIndex = idx + 1;
-    const chunkFindings = allFindings.filter((finding) => {
-      if (!allFilePaths.has(finding.file)) {
-        return chunkIndex === 1;
-      }
-      return bucketEntries.some((entry) => {
-        if (entry.relPath !== finding.file) return false;
-        if (entry.startLine !== null && entry.endLine !== null && Number.isInteger(finding.line)) {
-          return finding.line >= entry.startLine && finding.line <= entry.endLine;
-        }
-        return true;
-      });
-    });
+    const chunkFindings = selectChunkFindings(allFindings, allFilePaths, bucketEntries, chunkIndex === 1);
 
     const rendered = renderBriefPayload(stagedPkg, bucketEntries, {
       chunkIndex,
@@ -724,7 +771,8 @@ export async function invokeHttpRunner(httpConfig, brief, options = {}) {
       2
     );
   }
-  const timeoutMs = options.timeoutMs ?? httpConfig?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timeoutMs =
+    options.timeoutMs !== undefined ? options.timeoutMs : (httpConfig?.timeoutMs ?? DEFAULT_TIMEOUT_MS);
   const env = options.env ?? process.env;
 
   const headers = { 'Content-Type': 'application/json' };
@@ -767,7 +815,20 @@ export async function invokeHttpRunner(httpConfig, brief, options = {}) {
   }
 
   if (!res.ok) {
-    throw new RsmError('RUNNER_FAILED', `HTTP runner returned status ${res.status}`, 1);
+    let detailSnippet = '';
+    try {
+      detailSnippet = truncateDiagnostic(await res.text());
+    } catch {
+      detailSnippet = '';
+    }
+    throw new RsmError(
+      'RUNNER_FAILED',
+      detailSnippet
+        ? `HTTP runner returned status ${res.status}: ${detailSnippet}`
+        : `HTTP runner returned status ${res.status}`,
+      1,
+      { status: res.status }
+    );
   }
 
   let data;
@@ -868,7 +929,8 @@ async function invokeCliRunner(
 
   const { args, input } = buildCliInvocationArgs(adapter, cliConfig, brief);
   const cleanEnv = buildSanitizedCliEnv(adapter, env, effectivePath);
-  const effectiveTimeoutMs = timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const effectiveTimeoutMs = timeoutMs === undefined ? DEFAULT_TIMEOUT_MS : timeoutMs;
+  const hasTimeout = Number.isFinite(effectiveTimeoutMs) && effectiveTimeoutMs > 0;
   const emptyCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'rsm-vet-cwd-'));
 
   try {
@@ -914,11 +976,13 @@ async function invokeCliRunner(
         }
       };
 
-      const timeoutTimer = setTimeout(() => {
-        timedOut = true;
-        terminateChild();
-      }, effectiveTimeoutMs);
-      if (typeof timeoutTimer.unref === 'function') {
+      const timeoutTimer = hasTimeout
+        ? setTimeout(() => {
+            timedOut = true;
+            terminateChild();
+          }, effectiveTimeoutMs)
+        : null;
+      if (timeoutTimer && typeof timeoutTimer.unref === 'function') {
         timeoutTimer.unref();
       }
 
@@ -935,7 +999,9 @@ async function invokeCliRunner(
       }
 
       const cleanup = () => {
-        clearTimeout(timeoutTimer);
+        if (timeoutTimer) {
+          clearTimeout(timeoutTimer);
+        }
         if (killFallbackTimer) {
           clearTimeout(killFallbackTimer);
           killFallbackTimer = null;
@@ -1302,57 +1368,132 @@ async function invokeStandaloneChunkWithRetry(
 async function runChunkedStandaloneReview(
   pkg,
   spec,
-  { timeoutMs, env, pathEnv, signal, maxChunkBytes, maxRetries, onProgress }
+  {
+    timeoutMs,
+    env,
+    pathEnv,
+    signal,
+    maxChunkBytes = null,
+    minSplitBytes = MIN_ADAPTIVE_SPLIT_BYTES,
+    maxRetries = 1,
+    onProgress = null,
+  }
 ) {
-  const chunks = buildBlindBriefChunks(pkg, pkg.packageFiles, { maxChunkBytes });
+  const sortedFiles = [...(pkg.packageFiles ?? [])].sort((a, b) => compareLex(a.relPath, b.relPath));
+  const initialEntries = sortedFiles.map((f) => ({
+    ...f,
+    displayPath: f.relPath,
+    payloadBytes: Buffer.byteLength(formatEntryBody(f), 'utf8'),
+    startLine: null,
+    endLine: null,
+  }));
+  const allFilePaths = new Set(sortedFiles.map((f) => f.relPath));
+  const allFindings = Array.isArray(pkg.staticScan?.findings) ? pkg.staticScan.findings : [];
+
+  const splitFloor =
+    Number.isFinite(Number(minSplitBytes)) && Number(minSplitBytes) > 0
+      ? Math.floor(Number(minSplitBytes))
+      : MIN_ADAPTIVE_SPLIT_BYTES;
+
+  let learnedLimit =
+    maxChunkBytes !== null &&
+    maxChunkBytes !== undefined &&
+    Number.isFinite(Number(maxChunkBytes)) &&
+    Number(maxChunkBytes) > 0
+      ? Math.floor(Number(maxChunkBytes))
+      : Infinity;
+
+  let queue = packEntriesIntoBuckets(initialEntries, learnedLimit);
   let aggregateVerdict = 'PASS';
   let runnerName = null;
   let isolationLevel = null;
   let warning = null;
+  let firstNonce = null;
   const chunkOutputs = [];
 
-  for (const chunk of chunks) {
+  while (queue.length > 0) {
     if (signal?.aborted) {
       throw new RsmError('RUNNER_FAILED', 'Standalone vetting aborted', 1);
     }
+
+    const bucketEntries = queue[0];
+    const bucketBytes = bucketEntries.reduce((sum, e) => sum + e.payloadBytes, 0);
+    const chunkIndex = chunkOutputs.length + 1;
+    const chunkTotal = chunkOutputs.length + queue.length;
+
     if (typeof onProgress === 'function') {
       onProgress({
-        chunkIndex: chunk.chunkIndex,
-        chunkTotal: chunk.chunkTotal,
-        fileCount: chunk.filePaths.length,
+        chunkIndex,
+        chunkTotal,
+        fileCount: bucketEntries.length,
       });
     }
 
-    const res = await invokeStandaloneChunkWithRetry(spec, chunk.brief, {
-      timeoutMs,
-      env,
-      pathEnv,
-      signal,
-      maxRetries,
+    const isMulti = chunkTotal > 1;
+    const chunkFindings = isMulti
+      ? selectChunkFindings(allFindings, allFilePaths, bucketEntries, chunkIndex === 1)
+      : null;
+    const briefObj = renderBriefPayload(pkg, bucketEntries, {
+      chunkIndex: isMulti ? chunkIndex : null,
+      chunkTotal: isMulti ? chunkTotal : null,
+      findingsOverride: chunkFindings,
     });
 
-    if (VERDICT_RANK[res.verdict] > VERDICT_RANK[aggregateVerdict]) {
-      aggregateVerdict = res.verdict;
+    const canSplit = bucketBytes > splitFloor;
+    const effectiveRetries = canSplit ? 0 : maxRetries;
+
+    try {
+      const res = await invokeStandaloneChunkWithRetry(spec, briefObj.brief, {
+        timeoutMs,
+        env,
+        pathEnv,
+        signal,
+        maxRetries: effectiveRetries,
+      });
+
+      queue.shift();
+      if (VERDICT_RANK[res.verdict] > VERDICT_RANK[aggregateVerdict]) {
+        aggregateVerdict = res.verdict;
+      }
+      runnerName = res.runner;
+      isolationLevel = res.isolationLevel;
+      if (!warning && res.warning) {
+        warning = res.warning;
+      }
+      if (!firstNonce) {
+        firstNonce = briefObj.nonce;
+      }
+      chunkOutputs.push({
+        chunkIndex,
+        filePaths: bucketEntries.map((e) => e.displayPath),
+        output: res.output,
+      });
+    } catch (err) {
+      if (!signal?.aborted && canSplit && isContextOverflowError(err)) {
+        const nextLimit = Math.max(splitFloor, Math.floor(bucketBytes / 2));
+        if (nextLimit < bucketBytes) {
+          learnedLimit = Math.min(learnedLimit, nextLimit);
+          const remainingEntries = queue.flat();
+          const repacked = packEntriesIntoBuckets(remainingEntries, learnedLimit);
+          const repackedFirstBytes = repacked[0].reduce((sum, e) => sum + e.payloadBytes, 0);
+          if (repacked.length > queue.length || repackedFirstBytes < bucketBytes) {
+            queue = repacked;
+            continue;
+          }
+        }
+      }
+      throw err;
     }
-    runnerName = res.runner;
-    isolationLevel = res.isolationLevel;
-    if (!warning && res.warning) {
-      warning = res.warning;
-    }
-    chunkOutputs.push({
-      chunkIndex: chunk.chunkIndex,
-      filePaths: chunk.filePaths,
-      output: res.output,
-    });
   }
 
+  const totalChunks = chunkOutputs.length;
   const reportBody =
-    chunks.length === 1
+    totalChunks === 1
       ? chunkOutputs[0].output
       : `VERDICT: ${aggregateVerdict}\n\n${chunkOutputs
           .map(
-            (co) =>
-              `### Chunk ${co.chunkIndex}/${chunks.length} (${co.filePaths.join(', ')})\n\n${co.output.trim()}`
+            (co, idx) =>
+              `### Chunk ${idx + 1}/${totalChunks} (${co.filePaths.join(', ')})\n\n${co.output.trim()}`
           )
           .join('\n\n')}`;
 
@@ -1363,8 +1504,8 @@ async function runChunkedStandaloneReview(
     isolationLevel,
     warning,
     reportBody,
-    nonce: chunks[0].nonce,
-    chunkCount: chunks.length,
+    nonce: firstNonce,
+    chunkCount: totalChunks,
   };
 }
 
@@ -1377,7 +1518,8 @@ export async function vetStandalone(
     env = process.env,
     pathEnv = null,
     signal = null,
-    maxChunkBytes = DEFAULT_MAX_CHUNK_BYTES,
+    maxChunkBytes = null,
+    minSplitBytes = MIN_ADAPTIVE_SPLIT_BYTES,
     maxRetries = 1,
     onProgress = null,
   } = {}
@@ -1390,7 +1532,10 @@ export async function vetStandalone(
 
   const config = loadConfig(home);
   const spec = resolveRunnerSpec(config, runner);
-  const effectiveTimeoutMs = timeoutMs ?? config?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const effectiveTimeoutMs =
+    timeoutMs === undefined || timeoutMs === null
+      ? (config?.timeoutMs ?? DEFAULT_TIMEOUT_MS)
+      : timeoutMs;
 
   const review = await runChunkedStandaloneReview(staged, spec, {
     timeoutMs: effectiveTimeoutMs,
@@ -1398,6 +1543,7 @@ export async function vetStandalone(
     pathEnv,
     signal,
     maxChunkBytes,
+    minSplitBytes,
     maxRetries,
     onProgress,
   });
@@ -1547,7 +1693,8 @@ export async function auditInstalledStandalone(
     pathEnv = null,
     installedSkillsProvider = null,
     signal = null,
-    maxChunkBytes = DEFAULT_MAX_CHUNK_BYTES,
+    maxChunkBytes = null,
+    minSplitBytes = MIN_ADAPTIVE_SPLIT_BYTES,
     maxRetries = 1,
     onProgress = null,
   } = {}
@@ -1555,7 +1702,10 @@ export async function auditInstalledStandalone(
   const snapshot = inspectInstalledSkill(home, name, { installedSkillsProvider });
   const config = loadConfig(home);
   const spec = resolveRunnerSpec(config, runner);
-  const effectiveTimeoutMs = timeoutMs ?? config?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const effectiveTimeoutMs =
+    timeoutMs === undefined || timeoutMs === null
+      ? (config?.timeoutMs ?? DEFAULT_TIMEOUT_MS)
+      : timeoutMs;
 
   const review = await runChunkedStandaloneReview(snapshot, spec, {
     timeoutMs: effectiveTimeoutMs,
@@ -1563,6 +1713,7 @@ export async function auditInstalledStandalone(
     pathEnv,
     signal,
     maxChunkBytes,
+    minSplitBytes,
     maxRetries,
     onProgress,
   });

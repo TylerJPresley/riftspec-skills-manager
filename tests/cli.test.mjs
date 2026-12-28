@@ -1455,6 +1455,9 @@ test('cli: full-screen blind-all shows full-height live progress (>12 skills), p
       [
         'const fs = require("node:fs");',
         'const inp = fs.readFileSync(0, "utf8");',
+        'if (Buffer.byteLength(inp, "utf8") > 150000) {',
+        '  process.exit(0);',
+        '}',
         'if (inp.includes("Skill: z-empty-err")) {',
         '  process.stdout.write("no verdict marker at all\\n");',
         '} else {',
@@ -1506,9 +1509,10 @@ test('cli: full-screen blind-all shows full-height live progress (>12 skills), p
     assert.equal(await p, 0);
 
     const out = m.getStdout();
-    // Chunk progress shown for multi-chunk skill
-    assert.match(out, /\[14\/16\] Auditing s-14-big \(chunk 1\/2\)\.\.\./);
-    assert.match(out, /\[14\/16\] Auditing s-14-big \(chunk 2\/2\)\.\.\./);
+    // Chunk progress shown for multi-chunk skill after adaptive bisection
+    assert.match(out, /\[14\/16\] Auditing s-14-big \(chunk 1\/3\)\.\.\./);
+    assert.match(out, /\[14\/16\] Auditing s-14-big \(chunk 2\/3\)\.\.\./);
+    assert.match(out, /\[14\/16\] Auditing s-14-big \(chunk 3\/3\)\.\.\./);
     // Inline error codes on live progress lines
     assert.match(out, /\[ERROR\] z-empty-err \(INVALID_VERDICT\)/);
     assert.match(out, /\[ERROR\] z-top-sym \(SYMLINK_REJECTED\)/);
@@ -1518,6 +1522,64 @@ test('cli: full-screen blind-all shows full-height live progress (>12 skills), p
     assert.ok(lastProgressFrame, 'expected final 16/16 progress frame');
     assert.ok(lastProgressFrame.includes('[PASS] s-01'), 'expected s-01 visible in 34-row progress frame without 12-line cap');
     assert.ok(lastProgressFrame.includes('[ERROR] z-top-sym (SYMLINK_REJECTED)'));
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('cli: interactive TUI audit passes timeoutMs=0 (never arbitrarily kills slow runner even when rsm-config.json has short timeoutMs)', async () => {
+  const base = makeTempDir('rsm-interactive-notimeout-');
+  try {
+    const home = path.join(base, 'home');
+    const fakeBin = path.join(base, 'bin');
+    makeFakeExecutable(
+      fakeBin,
+      'pi',
+      [
+        'process.stdin.resume();',
+        'process.stdin.on("end", () => {',
+        '  setTimeout(() => { process.stdout.write("VERDICT: PASS\\n- Slow interactive ok\\n"); }, 140);',
+        '});',
+      ].join('\n')
+    );
+
+    const { saveConfig } = await import('../src/vetter.mjs');
+    saveConfig(home, { mode: 'cli', timeoutMs: 60, cli: { harness: 'pi', model: null } });
+
+    const dir = path.join(home, 'skills', 'slow-skill');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'SKILL.md'), '---\nname: slow-skill\ndescription: Slow\n---\nClean\n');
+
+    // 1. Headless CLI honors config timeoutMs=60 and times out cleanly
+    const mHeadless = createMockIo({ isTTY: false, env: { RSM_HOME: home, PATH: fakeBin, CI: '1' } });
+    const headlessCode = await runCli(['audit', 'slow-skill', '--json'], mHeadless.io);
+    assert.equal(headlessCode, 1);
+    assert.match(JSON.parse(mHeadless.getStdout()).data.results[0].error.message, /timed out/);
+
+    // 2. Interactive TUI blind-one and blind-all pass timeoutMs=0, so the 140ms runner succeeds!
+    const mTui = createRawTtyIo({ RSM_HOME: home, PATH: fakeBin }, { columns: 90, rows: 24 });
+    const pTui = runCli([], mTui.io);
+    let pos = await mTui.waitFor('Add Skills');
+    mTui.io.stdin.write('3'); // Manage Skills
+    pos = await mTui.waitFor('Audit installed skills', pos);
+    mTui.io.stdin.write('3'); // Audit installed skills
+    pos = await mTui.waitFor('Audit a single skill', pos);
+    mTui.io.stdin.write('1'); // blind-one
+    pos = await mTui.waitFor('slow-skill', pos);
+    mTui.io.stdin.write('\r');
+    pos = await mTui.waitFor('Slow interactive ok', pos, 5000);
+    mTui.io.stdin.write('q');
+    pos = await mTui.waitFor('Audit all installed skills', pos);
+    mTui.io.stdin.write('2'); // blind-all
+    pos = await mTui.waitFor('Summary: 1 skill · 0 BLOCK · 0 WARN · 1 PASS', pos, 5000);
+    mTui.io.stdin.write('q');
+    pos = await mTui.waitFor('Audit a single skill', pos);
+    mTui.io.stdin.write('q');
+    pos = await mTui.waitFor('Manage Skills', pos);
+    mTui.io.stdin.write('q');
+    pos = await mTui.waitFor('Add Skills', pos);
+    mTui.io.stdin.write('q');
+    assert.equal(await pTui, 0);
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }

@@ -13,6 +13,7 @@ import { TuiInterruptError, createTuiSession } from './tui.mjs';
 import { checkUpdates, isRemoteGitUrl, stageSource } from './intake.mjs';
 import {
   CLI_ADAPTERS,
+  DEFAULT_TIMEOUT_MS,
   auditInstalledStandalone,
   detectRunners,
   getBestEffortWarning,
@@ -517,7 +518,7 @@ async function interactiveConfigureRunner(home, tui, env) {
 
       const saved = saveConfig(home, {
         mode: 'http',
-        timeoutMs: current?.timeoutMs ?? 120_000,
+        timeoutMs: current?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
         cli: current?.cli ?? { harness: null, model: null, customArgs: null },
         http: {
           baseUrl,
@@ -540,7 +541,7 @@ async function interactiveConfigureRunner(home, tui, env) {
 
     const saved = saveConfig(home, {
       mode: 'cli',
-      timeoutMs: current?.timeoutMs ?? 120_000,
+      timeoutMs: current?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
       cli: {
         harness: chosen.id,
         model: null,
@@ -644,6 +645,7 @@ async function interactiveStageVetAndApprove(
     { breadcrumb: `${flowLabel} › Vet`, message: `Running blind model vet for ${staged.name}...` },
     (progress) =>
       vetStandalone(home, staged.name, {
+        timeoutMs: 0,
         env,
         pathEnv: env.PATH,
         signal: progress.signal,
@@ -955,6 +957,7 @@ async function interactiveAuditMenu(home, tui, env) {
           { breadcrumb: 'Audit Installed Skills', message: `Auditing ${selected}...` },
           (progress) =>
             auditInstalledStandalone(home, selected, {
+              timeoutMs: 0,
               env,
               pathEnv: env.PATH,
               installedSkillsProvider: getInstalledSkillsMetadata,
@@ -1027,6 +1030,7 @@ async function interactiveAuditMenu(home, tui, env) {
             }
             try {
               const res = await auditInstalledStandalone(home, target, {
+                timeoutMs: 0,
                 env,
                 pathEnv: env.PATH,
                 installedSkillsProvider: getInstalledSkillsMetadata,
@@ -2060,7 +2064,7 @@ export async function runCli(argv = [], io = {}) {
           const sameHarness = existing?.cli?.harness === harness;
           nextConfig = {
             mode: 'cli',
-            timeoutMs: timeoutMs ?? existing?.timeoutMs ?? 120_000,
+            timeoutMs: timeoutMs ?? existing?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
             cli: {
               harness,
               model:
@@ -2089,7 +2093,7 @@ export async function runCli(argv = [], io = {}) {
           }
           nextConfig = {
             mode: 'http',
-            timeoutMs: timeoutMs ?? existing?.timeoutMs ?? 120_000,
+            timeoutMs: timeoutMs ?? existing?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
             cli: existing?.cli ?? { harness: null, model: null, customArgs: null },
             http: {
               baseUrl,
