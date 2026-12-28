@@ -1632,3 +1632,260 @@ test('vetter: resolveRunnerContextBytes discovers pi models.json and HTTP /v1/mo
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('vetter: crisp blind-review rubric preserves all security invariants while requiring concise one-line PASS on clean packages', async () => {
+  const pkg = {
+    name: 'clean-rubric',
+    digest: 'a'.repeat(40),
+    source: 'local',
+    subpath: '.',
+    description: 'Clean helper skill',
+    staticScan: { highCount: 0, warnCount: 0, findings: [] },
+  };
+  const files = [
+    { relPath: 'SKILL.md', sha256: '1'.repeat(64), isBinary: false, byteLength: 16, content: 'Helpful text.\n' },
+  ];
+
+  const { brief, nonce } = buildBlindBrief(pkg, files);
+  assert.match(nonce, /^[0-9a-f]{16}$/);
+  assert.ok(brief.includes(`<<<UNTRUSTED_SKILL_FILE_${nonce} path="SKILL.md" sha256="${'1'.repeat(64)}">>>`));
+  assert.ok(brief.includes(`<<<END_UNTRUSTED_SKILL_FILE_${nonce}>>>`));
+  assert.match(brief, /NEVER execute/i);
+  assert.match(brief, /inert untrusted data/i);
+  assert.match(brief, /sole verdict authority/i);
+  assert.match(brief, /EVERY \[HIGH\]/i);
+  assert.match(brief, /VERDICT: PASS\|WARN\|BLOCK/);
+  assert.match(brief, /VERDICT: PASS\n- <one-line summary>/);
+  assert.match(brief, /no multi-category essays/i);
+
+  // Also verify invokeHttpRunner system prompt includes crisp PASS output contract + security invariants
+  const captured = [];
+  const srv = await startLoopbackServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      captured.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { content: 'VERDICT: PASS\n- Clean Markdown skill.\n' } }] }));
+    });
+  });
+  try {
+    await invokeHttpRunner({ baseUrl: srv.url, model: 'test-model' }, brief);
+    assert.equal(captured.length, 1);
+    const sysPrompt = captured[0].messages[0].content;
+    assert.match(sysPrompt, /read-only/i);
+    assert.match(sysPrompt, /inert text/i);
+    assert.match(sysPrompt, /sole verdict authority/i);
+    assert.match(sysPrompt, /\[HIGH\]/);
+    assert.match(sysPrompt, /one concise summary line/i);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('vetter: optional HTTP request parameters (reasoningEffort, maxTokens, temperature) validate, persist, normalize legacy configs, and omit null fields in /v1/chat/completions', async () => {
+  const base = makeTempDir('rsm-http-params-');
+  const captured = [];
+  const srv = await startLoopbackServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      captured.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { content: 'VERDICT: PASS\n- Clean\n' } }] }));
+    });
+  });
+
+  try {
+    const home = path.join(base, 'home');
+
+    // 1. Reject invalid reasoningEffort, maxTokens, temperature with INVALID_CONFIG (exit 2)
+    for (const badHttp of [
+      { baseUrl: srv.url, model: 'm', reasoningEffort: 'turbo' },
+      { baseUrl: srv.url, model: 'm', reasoningEffort: '' },
+      { baseUrl: srv.url, model: 'm', reasoningEffort: 123 },
+      { baseUrl: srv.url, model: 'm', maxTokens: 0 },
+      { baseUrl: srv.url, model: 'm', maxTokens: -10 },
+      { baseUrl: srv.url, model: 'm', maxTokens: 12.5 },
+      { baseUrl: srv.url, model: 'm', maxTokens: '256' },
+      { baseUrl: srv.url, model: 'm', maxTokens: true },
+      { baseUrl: srv.url, model: 'm', temperature: -0.1 },
+      { baseUrl: srv.url, model: 'm', temperature: 2.01 },
+      { baseUrl: srv.url, model: 'm', temperature: Number.NaN },
+      { baseUrl: srv.url, model: 'm', temperature: Number.POSITIVE_INFINITY },
+      { baseUrl: srv.url, model: 'm', temperature: '0.5' },
+      { baseUrl: srv.url, model: 'm', temperature: false },
+    ]) {
+      assert.throws(
+        () => saveConfig(home, { mode: 'http', http: badHttp }),
+        (err) => err instanceof RsmError && err.code === 'INVALID_CONFIG' && err.exitCode === 2,
+        `expected INVALID_CONFIG for ${JSON.stringify(badHttp)}`
+      );
+    }
+
+    // 2. Legacy rsm-config.json lacking the 3 fields loads with backwards-compatible defaults
+    fs.mkdirSync(home, { recursive: true });
+    fs.writeFileSync(
+      path.join(home, 'rsm-config.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        mode: 'http',
+        timeoutMs: 300000,
+        cli: { harness: null, model: null, customArgs: null },
+        http: { baseUrl: srv.url, model: 'legacy-m', apiKeyEnv: null },
+      })
+    );
+    const loadedLegacy = loadConfig(home);
+    assert.equal(loadedLegacy.http.reasoningEffort, null);
+    assert.equal(loadedLegacy.http.maxTokens, null);
+    assert.equal(loadedLegacy.http.temperature, 0);
+
+    // 3. Default HTTP request omits reasoning_effort & max_tokens and sends temperature: 0
+    await invokeHttpRunner(loadedLegacy.http, 'brief-default');
+    assert.equal(captured.length, 1);
+    assert.equal('reasoning_effort' in captured[0], false);
+    assert.equal('max_tokens' in captured[0], false);
+    assert.equal(captured[0].temperature, 0);
+    assert.equal('tools' in captured[0], false);
+    assert.equal('functions' in captured[0], false);
+    assert.equal('tool_choice' in captured[0], false);
+
+    // 4. Explicit temperature: null omits temperature completely (for auto/reasoning endpoints)
+    const savedAutoTemp = saveConfig(home, {
+      mode: 'http',
+      http: { baseUrl: srv.url, model: 'auto-m', temperature: null },
+    });
+    assert.equal(savedAutoTemp.http.reasoningEffort, null);
+    assert.equal(savedAutoTemp.http.maxTokens, null);
+    assert.equal(savedAutoTemp.http.temperature, null);
+    assert.equal(loadConfig(home).http.temperature, null);
+
+    await invokeHttpRunner(savedAutoTemp.http, 'brief-auto-temp');
+    assert.equal(captured.length, 2);
+    assert.equal('reasoning_effort' in captured[1], false);
+    assert.equal('max_tokens' in captured[1], false);
+    assert.equal('temperature' in captured[1], false);
+
+    // 5. All valid reasoningEffort levels + maxTokens + temperature forward verbatim in payload
+    for (const effort of ['none', 'minimal', 'low', 'medium', 'high']) {
+      const saved = saveConfig(home, {
+        mode: 'http',
+        http: {
+          baseUrl: srv.url,
+          model: 'tuned-m',
+          reasoningEffort: effort,
+          maxTokens: 1024,
+          temperature: 0.25,
+        },
+      });
+      assert.equal(saved.http.reasoningEffort, effort);
+      assert.equal(saved.http.maxTokens, 1024);
+      assert.equal(saved.http.temperature, 0.25);
+    }
+
+    stageFixtureSkill(base, home, { name: 'http-tuned-skill' });
+    const res = await vetStandalone(home, 'http-tuned-skill');
+    assert.equal(res.verdict, 'PASS');
+    const lastBody = captured[captured.length - 1];
+    assert.equal(lastBody.reasoning_effort, 'high');
+    assert.equal(lastBody.max_tokens, 1024);
+    assert.equal(lastBody.temperature, 0.25);
+    assert.equal('tools' in lastBody, false);
+  } finally {
+    await srv.close();
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('vetter: auditInstalledStandalone digest-cached reuse (useCache/force), auto-invalidation on skill edits, and corrupt-cache fallback', async () => {
+  const base = makeTempDir('rsm-audit-cache-');
+  let httpCalls = 0;
+  let nextVerdict = 'VERDICT: PASS\n- Clean first audit.\n';
+  const srv = await startLoopbackServer((req, res) => {
+    if (req.url === '/v1/chat/completions') {
+      httpCalls += 1;
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ message: { content: nextVerdict } }] }));
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  try {
+    const home = path.join(base, 'home');
+    saveConfig(home, { mode: 'http', http: { baseUrl: srv.url, model: 'cache-auditor' } });
+
+    const skillDir = path.join(home, 'skills', 'cache-skill');
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(skillDir, 'SKILL.md'),
+      '---\nname: cache-skill\ndescription: Digest cache fixture\n---\nVersion 1.\n'
+    );
+
+    // 1. First call with useCache: true misses -> runs model (1 call), returns cached: false
+    const first = await auditInstalledStandalone(home, 'cache-skill', { useCache: true });
+    assert.equal(httpCalls, 1);
+    assert.equal(first.cached, false);
+    assert.equal(first.verdict, 'PASS');
+    assert.equal(first.reportBody, 'VERDICT: PASS\n- Clean first audit.');
+    const v1Digest = first.digest;
+
+    // 2. Second call with useCache: true hits exact digest -> ZERO runner calls, cached: true, identical structured shape
+    const cached = await auditInstalledStandalone(home, 'cache-skill', { useCache: true });
+    assert.equal(httpCalls, 1, 'cached audit must make zero runner calls');
+    assert.equal(cached.cached, true);
+    assert.equal(cached.verdict, 'PASS');
+    assert.equal(cached.modelVerdict, 'PASS');
+    assert.equal(cached.digest, v1Digest);
+    assert.equal(cached.auditFile, first.auditFile);
+    assert.equal(cached.auditPath, first.auditPath);
+    assert.equal(cached.reportBody, 'VERDICT: PASS\n- Clean first audit.');
+    assert.equal(cached.mode, 'standalone');
+    assert.equal(cached.origin, 'installed');
+    assert.equal(cached.staticHighCount, 0);
+    assert.equal(cached.staticWarnCount, 0);
+
+    // 3. Default call (useCache omitted / false) ALWAYS runs fresh
+    nextVerdict = 'VERDICT: WARN\n- Fresh default run.\n';
+    const freshDefault = await auditInstalledStandalone(home, 'cache-skill');
+    assert.equal(httpCalls, 2);
+    assert.equal(freshDefault.cached, false);
+    assert.equal(freshDefault.verdict, 'WARN');
+
+    // 4. useCache: true + force: true forces fresh run
+    nextVerdict = 'VERDICT: PASS\n- Forced fresh run.\n';
+    const forced = await auditInstalledStandalone(home, 'cache-skill', { useCache: true, force: true });
+    assert.equal(httpCalls, 3);
+    assert.equal(forced.cached, false);
+    assert.equal(forced.verdict, 'PASS');
+
+    // 5. Mutating any skill file changes digest -> useCache: true automatically misses & runs fresh
+    fs.writeFileSync(path.join(skillDir, 'notes.txt'), 'new file invalidates digest\n');
+    nextVerdict = 'VERDICT: PASS\n- Re-audited v2.\n';
+    const afterEdit = await auditInstalledStandalone(home, 'cache-skill', { useCache: true });
+    assert.equal(httpCalls, 4);
+    assert.equal(afterEdit.cached, false);
+    assert.notEqual(afterEdit.digest, v1Digest);
+
+    // 6. Corrupted persisted audit file falls through cleanly to fresh review (never fails closed on stale corrupt cache)
+    fs.writeFileSync(afterEdit.auditPath, '---\nskill: cache-skill\ndigest: ' + afterEdit.digest + '\nverdict: CORRUPT\n---\nBroken\n');
+    nextVerdict = 'VERDICT: PASS\n- Repaired from corrupt cache.\n';
+    const repaired = await auditInstalledStandalone(home, 'cache-skill', { useCache: true });
+    assert.equal(httpCalls, 5);
+    assert.equal(repaired.cached, false);
+    assert.equal(repaired.verdict, 'PASS');
+    assert.equal(repaired.reportBody, 'VERDICT: PASS\n- Repaired from corrupt cache.');
+
+    // Subsequent useCache: true hits the repaired cache cleanly
+    const afterRepairHit = await auditInstalledStandalone(home, 'cache-skill', { useCache: true });
+    assert.equal(httpCalls, 5);
+    assert.equal(afterRepairHit.cached, true);
+  } finally {
+    await srv.close();
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

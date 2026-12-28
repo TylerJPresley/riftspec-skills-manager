@@ -48,8 +48,10 @@ rsm apply my-skill --commit <40-char-sha>
 
 rsm check
 rsm verify
-rsm audit --all
-rsm audit my-skill
+rsm audit --all           # reuses valid digest-bound audits for unchanged skills
+rsm audit --all --force   # forces fresh blind review for every installed skill
+rsm audit my-skill        # always runs fresh blind review
+rsm config --mode http --base-url http://127.0.0.1:11434 --model qwen2.5-coder --reasoning-effort low --max-tokens 1024 --temperature 0
 rsm adopt --all
 rsm rollback my-skill
 ```

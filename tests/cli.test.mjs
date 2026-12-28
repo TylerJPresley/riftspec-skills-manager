@@ -441,10 +441,10 @@ test('cli: piped stdout (stdin.isTTY && !stdout.isTTY) exits 2 and interactive U
     });
     assert.equal(pipedCode, 2);
 
-    // Pre-configure HTTP runner via interactive first-run (1 = Local API -> URL -> 1 = probed http-auditor -> blank key), install v1, update upstream to v2, then run option 2 (Update Skills)
+    // Pre-configure HTTP runner via interactive first-run (1 = Local API -> URL -> 1 = probed http-auditor -> blank key -> blank tuning prompts), install v1, update upstream to v2, then run option 2 (Update Skills)
     const upPkg = makeSkillPackage(base, 'up-pkg', { name: 'updatable', body: 'Version 1\n' });
     const m1 = createMockIo({
-      input: ['1', srv.url, '1', '', '1', upPkg, 'yes', 'yes', '0', ''].join('\n'),
+      input: ['1', srv.url, '1', '', '', '', '', '1', upPkg, 'yes', 'yes', '0', ''].join('\n'),
       isTTY: true,
       env: { RSM_HOME: home, PATH: '', CI: '' },
     });
@@ -618,7 +618,7 @@ test('cli: rsm audit rejects removed --static-only (exit 2), enforces upfront ex
     const emptyParsed = JSON.parse(mEmptyJson.getStdout());
     assert.equal(emptyParsed.ok, true);
     assert.equal('staticOnly' in emptyParsed.data, false);
-    assert.deepEqual(emptyParsed.data.summary, { total: 0, pass: 0, warn: 0, block: 0, errors: 0 });
+    assert.deepEqual(emptyParsed.data.summary, { total: 0, pass: 0, warn: 0, block: 0, errors: 0, cached: 0 });
     assert.deepEqual(emptyParsed.data.results, []);
 
     const mEmptyHuman = createMockIo({ isTTY: false, env });
@@ -648,15 +648,15 @@ test('cli: rsm audit rejects removed --static-only (exit 2), enforces upfront ex
     assert.equal(pwJson.ok, true);
     assert.equal('staticOnly' in pwJson.data, false);
     assert.deepEqual(pwJson.data.results.map((r) => r.skill), ['clean-one', 'warn-one']);
-    assert.deepEqual(pwJson.data.summary, { total: 2, pass: 1, warn: 1, block: 0, errors: 0 });
+    assert.deepEqual(pwJson.data.summary, { total: 2, pass: 1, warn: 1, block: 0, errors: 0, cached: 0 });
 
-    // --all --json continues through all entries and exits 1 on BLOCK/ERROR
+    // --all --json continues through all entries (reusing cached audits for clean-one & warn-one) and exits 1 on BLOCK/ERROR
     const mAllJson = createMockIo({ isTTY: false, env });
     assert.equal(await runCli(['audit', '--all', '--runner', 'cli:pi', '--json'], mAllJson.io), 1);
     const allJson = JSON.parse(mAllJson.getStdout());
     assert.equal(allJson.ok, false);
     assert.equal(allJson.error.code, 'AUDIT_BLOCKED');
-    assert.deepEqual(allJson.data.summary, { total: 5, pass: 1, warn: 1, block: 1, errors: 2 });
+    assert.deepEqual(allJson.data.summary, { total: 5, pass: 1, warn: 1, block: 1, errors: 2, cached: 2 });
     const byName = Object.fromEntries(allJson.data.results.map((r) => [r.skill, r]));
     assert.equal(byName['clean-one'].verdict, 'PASS');
     assert.equal(byName['clean-one'].staticHighCount, 0);
@@ -1046,6 +1046,12 @@ test('cli: full-screen raw-mode TUI simplified Configure Model (CLI immediate sa
     m2.io.stdin.write('\x1b[B\r'); // select second model (llama-vetter)
     pos = await m2.waitFor('API key env var', pos);
     m2.io.stdin.write('\r');
+    pos = await m2.waitFor('Reasoning effort', pos);
+    m2.io.stdin.write('\r');
+    pos = await m2.waitFor('Max output tokens', pos);
+    m2.io.stdin.write('\r');
+    pos = await m2.waitFor('Temperature', pos);
+    m2.io.stdin.write('\r');
     pos = await m2.waitFor('Saved Local API runner', pos);
     m2.io.stdin.write('\r');
     pos = await m2.waitFor('Add Skills', pos);
@@ -1068,6 +1074,12 @@ test('cli: full-screen raw-mode TUI simplified Configure Model (CLI immediate sa
     pos = await m3.waitFor('Model name', pos);
     m3.io.stdin.write('\x15custom-local-model\r');
     pos = await m3.waitFor('API key env var', pos);
+    m3.io.stdin.write('\r');
+    pos = await m3.waitFor('Reasoning effort', pos);
+    m3.io.stdin.write('\r');
+    pos = await m3.waitFor('Max output tokens', pos);
+    m3.io.stdin.write('\r');
+    pos = await m3.waitFor('Temperature', pos);
     m3.io.stdin.write('\r');
     pos = await m3.waitFor('Saved Local API runner', pos);
     m3.io.stdin.write('\r');
@@ -1231,6 +1243,12 @@ test('cli: first-run invalid HTTP URL / apiKeyEnv displays actionable error clea
     mSwitch.io.stdin.write('\r');
     pos = await mSwitch.waitFor('API key env var', pos);
     mSwitch.io.stdin.write('\r');
+    pos = await mSwitch.waitFor('Reasoning effort', pos);
+    mSwitch.io.stdin.write('\r');
+    pos = await mSwitch.waitFor('Max output tokens', pos);
+    mSwitch.io.stdin.write('\r');
+    pos = await mSwitch.waitFor('Temperature', pos);
+    mSwitch.io.stdin.write('\r');
     pos = await mSwitch.waitFor('Saved Local API runner', pos);
     mSwitch.io.stdin.write('\r');
     pos = await mSwitch.waitFor('Add Skills', pos);
@@ -1390,8 +1408,8 @@ test('cli: full-screen Audit Installed Skills renders aligned tag-only summary t
     m.io.stdin.write('3'); // Audit installed skills
     pos = await m.waitFor('Audit all installed skills', pos);
 
-    // Option 2 -> Audit all installed skills -> summary sorted BLOCK (z-block) -> WARN (m-warn) -> PASS (a-pass)
-    m.io.stdin.write('2');
+    // Option 3 -> Force re-audit all (fresh review of tracked a-pass + unmanaged m-warn/z-block) -> summary sorted BLOCK (z-block) -> WARN (m-warn) -> PASS (a-pass)
+    m.io.stdin.write('3');
     pos = await m.waitFor('Summary: 3 skills · 1 BLOCK · 1 WARN · 1 PASS', pos, 5000);
     const summarySlice = m.getStdout().slice(pos - 800, pos + 800);
     const idxBlock = summarySlice.indexOf('z-block');
@@ -1647,8 +1665,8 @@ test('cli: full-screen Audit Installed Skills shows Retry N errored skill(s), re
     m.io.stdin.write('3'); // Manage Skills
     pos = await m.waitFor('Audit installed skills', pos);
     m.io.stdin.write('3'); // Audit installed skills
-    pos = await m.waitFor('Audit all installed skills', pos);
-    m.io.stdin.write('2'); // blind-all -> flaky-tracked errors, steady-ok passes
+    pos = await m.waitFor('Force re-audit all', pos);
+    m.io.stdin.write('3'); // force re-audit all -> flaky-tracked runs fresh and errors, steady-ok passes
     pos = await m.waitFor('↻ Retry 1 errored skill', pos, 5000);
     assert.ok(m.getStdout().slice(pos - 600, pos + 600).includes('Summary: 2 skills · 0 BLOCK · 0 WARN · 1 PASS · 1 ERROR'));
 
@@ -1754,6 +1772,317 @@ test('cli: full-screen Manage Skills List renders 1-skill-per-line (>10 skills, 
     m.io.stdin.write('q');
     assert.equal(await p, 0);
   } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('cli: headless rsm config HTTP tuning flags (--reasoning-effort, --max-tokens, --temperature) validate, map auto->null, reject cli/conflicts with exit 2, and forward in HTTP requests', async () => {
+  const base = makeTempDir('rsm-cli-http-tuning-');
+  const captured = [];
+  const srv = await startLoopbackServer((req, res) => {
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'tuned-model' }] }));
+      return;
+    }
+    if (req.url === '/v1/chat/completions') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        captured.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ message: { content: 'VERDICT: PASS\n- Clean\n' } }] }));
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  try {
+    const home = path.join(base, 'home');
+    const env = { RSM_HOME: home, CI: '1' };
+    const runJson = async (argv) => {
+      const m = createMockIo({ isTTY: false, env });
+      const code = await runCli([...argv, '--json'], m.io);
+      return { code, parsed: JSON.parse(m.getStdout()), stderr: m.getStderr() };
+    };
+
+    // 1. Configure HTTP runner with explicit tuning params
+    const r1 = await runJson([
+      'config',
+      '--mode',
+      'http',
+      '--base-url',
+      srv.url,
+      '--model',
+      'tuned-model',
+      '--reasoning-effort',
+      'low',
+      '--max-tokens',
+      '512',
+      '--temperature',
+      '0.2',
+    ]);
+    assert.equal(r1.code, 0);
+    assert.equal(r1.parsed.data.config.http.reasoningEffort, 'low');
+    assert.equal(r1.parsed.data.config.http.maxTokens, 512);
+    assert.equal(r1.parsed.data.config.http.temperature, 0.2);
+
+    // Audit an installed skill and verify HTTP payload includes all 3 params
+    const skillDir = path.join(home, 'skills', 'tuned-skill');
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.writeFileSync(path.join(skillDir, 'SKILL.md'), '---\nname: tuned-skill\ndescription: Tuned\n---\nClean\n');
+
+    const a1 = await runJson(['audit', 'tuned-skill']);
+    assert.equal(a1.code, 0);
+    assert.equal(captured.length, 1);
+    assert.equal(captured[0].reasoning_effort, 'low');
+    assert.equal(captured[0].max_tokens, 512);
+    assert.equal(captured[0].temperature, 0.2);
+
+    // 2. Reset all 3 to 'auto' -> stored as null and OMITTED from HTTP request body
+    const rAuto = await runJson([
+      'config',
+      '--reasoning-effort',
+      'auto',
+      '--max-tokens',
+      'auto',
+      '--temperature',
+      'auto',
+    ]);
+    assert.equal(rAuto.code, 0);
+    assert.equal(rAuto.parsed.data.config.http.reasoningEffort, null);
+    assert.equal(rAuto.parsed.data.config.http.maxTokens, null);
+    assert.equal(rAuto.parsed.data.config.http.temperature, null);
+
+    const a2 = await runJson(['audit', 'tuned-skill']);
+    assert.equal(a2.code, 0);
+    assert.equal(captured.length, 2);
+    assert.equal('reasoning_effort' in captured[1], false);
+    assert.equal('max_tokens' in captured[1], false);
+    assert.equal('temperature' in captured[1], false);
+
+    // 3. Reject invalid values, conflicts, CLI-mode usage, and non-config usage with exit 2 without mutating config
+    const beforeBad = JSON.stringify(loadConfig(home));
+    for (const badArgv of [
+      ['config', '--reasoning-effort', 'turbo'],
+      ['config', '--reasoning-effort', ''],
+      ['config', '--max-tokens', '0'],
+      ['config', '--max-tokens', '-5'],
+      ['config', '--max-tokens', '12.5'],
+      ['config', '--max-tokens', 'abc'],
+      ['config', '--temperature', '-0.1'],
+      ['config', '--temperature', '2.5'],
+      ['config', '--temperature', 'abc'],
+      ['config', '--temperature', ''],
+      ['config', '--show', '--reasoning-effort', 'low'],
+      ['config', '--detect', '--max-tokens', '256'],
+      ['config', '--mode', 'cli', '--harness', 'pi', '--reasoning-effort', 'low'],
+      ['config', '--mode', 'cli', '--harness', 'pi', '--max-tokens', '256'],
+      ['config', '--mode', 'cli', '--harness', 'pi', '--temperature', '0'],
+      ['list', '--reasoning-effort', 'low'],
+    ]) {
+      const badRes = await runJson(badArgv);
+      assert.equal(badRes.code, 2, `expected exit 2 for ${badArgv.join(' ')}`);
+    }
+    assert.equal(JSON.stringify(loadConfig(home)), beforeBad);
+  } finally {
+    await srv.close();
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('cli: headless rsm audit --all caches unchanged skills, --force re-audits fresh, single skill stays fresh, and --force conflicts exit 2', async () => {
+  const base = makeTempDir('rsm-cli-audit-cache-');
+  let httpCalls = 0;
+  const srv = await startLoopbackServer((req, res) => {
+    if (req.url === '/v1/chat/completions') {
+      httpCalls += 1;
+      req.resume();
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ message: { content: 'VERDICT: PASS\n- Clean\n' } }] }));
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  try {
+    const home = path.join(base, 'home');
+    const env = { RSM_HOME: home, CI: '1' };
+    const runJson = async (argv) => {
+      const m = createMockIo({ isTTY: false, env });
+      const code = await runCli([...argv, '--json'], m.io);
+      return { code, parsed: JSON.parse(m.getStdout()), stderr: m.getStderr() };
+    };
+
+    const { saveConfig } = await import('../src/vetter.mjs');
+    saveConfig(home, { mode: 'http', http: { baseUrl: srv.url, model: 'auditor' } });
+
+    // Install one tracked skill (initial WARN audit via --record) + one unmanaged skill
+    const pkgTracked = makeSkillPackage(base, 'pkg-tr', { name: 'tr-skill', body: 'Tracked body\n' });
+    const stg = await runJson(['stage', pkgTracked]);
+    const draftWarn = path.join(base, 'w.md');
+    fs.writeFileSync(draftWarn, 'VERDICT: WARN\n- initial\n');
+    await runJson(['vet', 'tr-skill', '--record', draftWarn]);
+    await runJson(['apply', 'tr-skill', '--commit', stg.parsed.data.digest]);
+
+    const unmDir = path.join(home, 'skills', 'unm-skill');
+    fs.mkdirSync(unmDir, { recursive: true });
+    fs.writeFileSync(path.join(unmDir, 'SKILL.md'), '---\nname: unm-skill\ndescription: Unmanaged\n---\nBody\n');
+
+    // 1. --force conflicts exit 2 with zero HTTP calls
+    for (const badArgv of [
+      ['audit', 'unm-skill', '--print-brief', '--force'],
+      ['audit', 'unm-skill', '--record', draftWarn, '--force'],
+      ['list', '--force'],
+    ]) {
+      const r = await runJson(badArgv);
+      assert.equal(r.code, 2, `expected exit 2 for ${badArgv.join(' ')}`);
+    }
+    assert.equal(httpCalls, 0);
+
+    // 2. First rsm audit --all: tr-skill already has valid audit (WARN) from apply -> cached: true (0 calls); unm-skill runs fresh (1 call)
+    const all1 = await runJson(['audit', '--all']);
+    assert.equal(all1.code, 0);
+    assert.equal(httpCalls, 1);
+    assert.deepEqual(all1.parsed.data.summary, { total: 2, pass: 1, warn: 1, block: 0, errors: 0, cached: 1 });
+    const by1 = Object.fromEntries(all1.parsed.data.results.map((r) => [r.skill, r]));
+    assert.equal(by1['tr-skill'].cached, true);
+    assert.equal(by1['unm-skill'].cached, false);
+
+    // 3. Second rsm audit --all: BOTH cached -> 0 new HTTP calls, human output shows (cached) and cached=2
+    const mHumanCached = createMockIo({ isTTY: false, env });
+    assert.equal(await runCli(['audit', '--all'], mHumanCached.io), 0);
+    assert.equal(httpCalls, 1);
+    assert.match(mHumanCached.getStdout(), /unm-skill: PASS .* \(cached\)/);
+    assert.match(mHumanCached.getStdout(), /Audit Summary: total=2, PASS=1, WARN=1, BLOCK=0, ERROR=0, cached=2/);
+
+    // 4. Single-skill rsm audit tr-skill ALWAYS runs fresh (upgrades tracked lock verdict from WARN -> PASS!)
+    const singleFresh = await runJson(['audit', 'tr-skill']);
+    assert.equal(singleFresh.code, 0);
+    assert.equal(httpCalls, 2);
+    assert.equal(singleFresh.parsed.data.results[0].cached, false);
+    assert.equal(singleFresh.parsed.data.results[0].verdict, 'PASS');
+    assert.equal(singleFresh.parsed.data.results[0].lockUpdated, true);
+    assert.equal(readLock(home).skills['tr-skill'].auditVerdict, 'PASS');
+
+    // 5. rsm audit --all --force re-audits BOTH fresh (+2 HTTP calls = 4 total)
+    const forcedAll = await runJson(['audit', '--all', '--force']);
+    assert.equal(forcedAll.code, 0);
+    assert.equal(httpCalls, 4);
+    assert.deepEqual(forcedAll.parsed.data.summary, { total: 2, pass: 2, warn: 0, block: 0, errors: 0, cached: 0 });
+    assert.equal(forcedAll.parsed.data.results.every((r) => r.cached === false), true);
+  } finally {
+    await srv.close();
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('cli: interactive full-screen Configure Model HTTP tuning prompts and 3-option Audit menu (single, cached all, force re-audit all)', async () => {
+  const base = makeTempDir('rsm-tui-fast-audit-');
+  let httpCalls = 0;
+  const capturedPayloads = [];
+  const srv = await startLoopbackServer((req, res) => {
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'fast-auditor' }] }));
+      return;
+    }
+    if (req.url === '/v1/chat/completions') {
+      httpCalls += 1;
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        capturedPayloads.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ message: { content: 'VERDICT: PASS\n- Clean\n' } }] }));
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  try {
+    const home = path.join(base, 'home');
+    for (const s of ['skill-one', 'skill-two']) {
+      const dir = path.join(home, 'skills', s);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'SKILL.md'), `---\nname: ${s}\ndescription: Demo ${s}\n---\nClean\n`);
+    }
+
+    const m = createRawTtyIo({ RSM_HOME: home, PATH: '' }, { columns: 96, rows: 28 });
+    const p = runCli([], m.io);
+
+    // 1. First-run Configure Model -> Local API -> set reasoningEffort=minimal, maxTokens=256, temperature=auto (null)
+    let pos = await m.waitFor('Local API server');
+    m.io.stdin.write('\r'); // Local API server
+    pos = await m.waitFor('Server base URL', pos);
+    m.io.stdin.write(`${srv.url}\r`);
+    pos = await m.waitFor('fast-auditor', pos);
+    m.io.stdin.write('\r');
+    pos = await m.waitFor('API key env var', pos);
+    m.io.stdin.write('\r');
+    pos = await m.waitFor('Reasoning effort', pos);
+    m.io.stdin.write('minimal\r');
+    pos = await m.waitFor('Max output tokens', pos);
+    m.io.stdin.write('256\r');
+    pos = await m.waitFor('Temperature', pos);
+    m.io.stdin.write('auto\r');
+    pos = await m.waitFor('Saved Local API runner', pos);
+    m.io.stdin.write('\r');
+    pos = await m.waitFor('Add Skills', pos);
+
+    const cfg = loadConfig(home);
+    assert.equal(cfg.http.reasoningEffort, 'minimal');
+    assert.equal(cfg.http.maxTokens, 256);
+    assert.equal(cfg.http.temperature, null);
+
+    // 2. Manage Skills -> Audit installed skills -> verify 3 options
+    m.io.stdin.write('3'); // Manage Skills
+    pos = await m.waitFor('Audit installed skills', pos);
+    m.io.stdin.write('3'); // Audit installed skills
+    pos = await m.waitFor('Force re-audit all', pos);
+
+    // Option 1: Audit a single skill (skill-one) -> 1 HTTP call
+    m.io.stdin.write('1');
+    pos = await m.waitFor('skill-one', pos);
+    m.io.stdin.write('\r');
+    pos = await m.waitFor('Audit Result: skill-one', pos, 5000);
+    assert.equal(httpCalls, 1);
+    assert.equal(capturedPayloads[0].reasoning_effort, 'minimal');
+    assert.equal(capturedPayloads[0].max_tokens, 256);
+    assert.equal('temperature' in capturedPayloads[0], false);
+    m.io.stdin.write('q');
+    pos = await m.waitFor('Force re-audit all', pos);
+
+    // Option 2: Audit all installed skills -> skill-one cached (0 calls), skill-two fresh (+1 call = 2 total), summary shows '1 cached'
+    m.io.stdin.write('2');
+    pos = await m.waitFor('Summary: 2 skills · 0 BLOCK · 0 WARN · 2 PASS · 1 cached', pos, 5000);
+    assert.equal(httpCalls, 2);
+    assert.ok(m.getStdout().slice(pos - 600, pos + 600).includes('(cached)'));
+    m.io.stdin.write('q');
+    pos = await m.waitFor('Force re-audit all', pos);
+
+    // Option 3: Force re-audit all -> BOTH skills re-audited fresh (+2 calls = 4 total), zero cached!
+    m.io.stdin.write('3');
+    pos = await m.waitFor('Summary: 2 skills · 0 BLOCK · 0 WARN · 2 PASS', pos, 5000);
+    assert.equal(httpCalls, 4);
+    assert.equal(m.getStdout().slice(pos - 400, pos + 200).includes('cached'), false);
+    m.io.stdin.write('q');
+    pos = await m.waitFor('Force re-audit all', pos);
+    m.io.stdin.write('q');
+    pos = await m.waitFor('Manage Skills', pos);
+    m.io.stdin.write('q');
+    pos = await m.waitFor('Add Skills', pos);
+    m.io.stdin.write('q');
+    assert.equal(await p, 0);
+  } finally {
+    await srv.close();
     fs.rmSync(base, { recursive: true, force: true });
   }
 });

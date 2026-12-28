@@ -14,6 +14,7 @@ import { checkUpdates, isRemoteGitUrl, stageSource } from './intake.mjs';
 import {
   CLI_ADAPTERS,
   DEFAULT_TIMEOUT_MS,
+  VALID_REASONING_EFFORTS,
   auditInstalledStandalone,
   detectRunners,
   getBestEffortWarning,
@@ -55,6 +56,7 @@ const BOOLEAN_FLAGS = Object.freeze({
   '--print-brief': 'printBrief',
   '--allow-block': 'allowBlock',
   '--all': 'all',
+  '--force': 'force',
   '--detect': 'detect',
   '--show': 'show',
 });
@@ -75,6 +77,9 @@ const VALUE_FLAGS = Object.freeze({
   '--model': 'model',
   '--base-url': 'baseUrl',
   '--api-key-env': 'apiKeyEnv',
+  '--reasoning-effort': 'reasoningEffort',
+  '--max-tokens': 'maxTokens',
+  '--temperature': 'temperature',
   '--timeout-ms': 'timeoutMs',
 });
 
@@ -153,7 +158,7 @@ function getUsageText() {
     '  rsm check [name]                     Read-only upstream update check',
     '  rsm stage <source>                   Stage into quarantine, scan, and diff',
     '  rsm vet <name>                       Run blind security vetting (or --print-brief / --record)',
-    '  rsm audit [name... | --all]          Read-only blind security audit of installed skills',
+    '  rsm audit [name... | --all]          Read-only blind security audit of installed skills (--force skips cache)',
     '  rsm add <source>                     Stage + vet and print exact rsm apply command (never auto-applies)',
     '  rsm apply <name> --commit <digest>   Install audited skill into active skills directory',
     '  rsm list                             List tracked and unmanaged skills',
@@ -187,6 +192,85 @@ function parseOptionalTimeoutMs(raw) {
     throw new RsmError(
       'INVALID_USAGE',
       `Invalid --timeout-ms value: ${raw} (must be non-negative integer; 0 for unlimited)`,
+      2
+    );
+  }
+  return num;
+}
+
+const ENV_VAR_NAME_RE = /^[A-Z_][A-Z0-9_]*$/;
+
+function parseReasoningEffortInput(raw, { allowBlank = false, errorCode = 'INVALID_USAGE' } = {}) {
+  const trimmed = String(raw ?? '').trim();
+  if (trimmed.length === 0) {
+    if (allowBlank) return null;
+    throw new RsmError(
+      errorCode,
+      `Invalid --reasoning-effort value: ${JSON.stringify(raw)} (expected ${VALID_REASONING_EFFORTS.join('|')}|auto)`,
+      2
+    );
+  }
+  if (trimmed === 'auto') return null;
+  if (VALID_REASONING_EFFORTS.includes(trimmed)) return trimmed;
+  throw new RsmError(
+    errorCode,
+    `Invalid reasoning effort: ${JSON.stringify(raw)} (expected ${VALID_REASONING_EFFORTS.join('|')}|auto)`,
+    2
+  );
+}
+
+function parseMaxTokensInput(raw, { allowBlank = false, errorCode = 'INVALID_USAGE' } = {}) {
+  const trimmed = String(raw ?? '').trim();
+  if (trimmed.length === 0) {
+    if (allowBlank) return null;
+    throw new RsmError(
+      errorCode,
+      `Invalid --max-tokens value: ${JSON.stringify(raw)} (expected positive integer or auto)`,
+      2
+    );
+  }
+  if (trimmed === 'auto') return null;
+  if (!/^[1-9]\d*$/.test(trimmed)) {
+    throw new RsmError(
+      errorCode,
+      `Invalid max tokens: ${JSON.stringify(raw)} (expected positive integer or auto)`,
+      2
+    );
+  }
+  const num = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(num) || num <= 0) {
+    throw new RsmError(
+      errorCode,
+      `Invalid max tokens: ${JSON.stringify(raw)} (expected positive integer or auto)`,
+      2
+    );
+  }
+  return num;
+}
+
+function parseTemperatureInput(raw, { allowBlank = false, errorCode = 'INVALID_USAGE' } = {}) {
+  const trimmed = String(raw ?? '').trim();
+  if (trimmed.length === 0) {
+    if (allowBlank) return 0;
+    throw new RsmError(
+      errorCode,
+      `Invalid --temperature value: ${JSON.stringify(raw)} (expected number 0..2 or auto)`,
+      2
+    );
+  }
+  if (trimmed === 'auto') return null;
+  if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(trimmed)) {
+    throw new RsmError(
+      errorCode,
+      `Invalid temperature: ${JSON.stringify(raw)} (expected number 0..2 or auto)`,
+      2
+    );
+  }
+  const num = Number(trimmed);
+  if (!Number.isFinite(num) || num < 0 || num > 2) {
+    throw new RsmError(
+      errorCode,
+      `Invalid temperature: ${JSON.stringify(raw)} (expected number 0..2 or auto)`,
       2
     );
   }
@@ -302,13 +386,15 @@ function summarizeAuditResults(results) {
   let warn = 0;
   let block = 0;
   let errors = 0;
+  let cached = 0;
   for (const r of results) {
+    if (r.cached === true) cached += 1;
     if (r.verdict === 'PASS') pass += 1;
     else if (r.verdict === 'WARN') warn += 1;
     else if (r.verdict === 'BLOCK') block += 1;
     else errors += 1;
   }
-  return { total: results.length, pass, warn, block, errors };
+  return { total: results.length, pass, warn, block, errors, cached };
 }
 
 function formatAuditResultsHuman(results, summary) {
@@ -322,9 +408,10 @@ function formatAuditResultsHuman(results, summary) {
     }
     const trackedLabel = item.tracked ? 'tracked' : 'unmanaged';
     const collisionCount = Array.isArray(item.triggerCollisions) ? item.triggerCollisions.length : 0;
+    const cachedSuffix = item.cached ? ' (cached)' : '';
     const auditSuffix = item.auditFile ? ` audit=${item.auditFile}` : '';
     lines.push(
-      `${sanitizeTerminalText(item.skill)}: ${item.verdict} [${item.mode}, ${trackedLabel}, ${item.verifyStatus}] (HIGH=${item.staticHighCount ?? 0}, WARN=${item.staticWarnCount ?? 0}, collisions=${collisionCount})${auditSuffix}`
+      `${sanitizeTerminalText(item.skill)}: ${item.verdict} [${item.mode}, ${trackedLabel}, ${item.verifyStatus}] (HIGH=${item.staticHighCount ?? 0}, WARN=${item.staticWarnCount ?? 0}, collisions=${collisionCount})${cachedSuffix}${auditSuffix}`
     );
     const findings = Array.isArray(item.staticScan?.findings) ? item.staticScan.findings : [];
     for (const f of findings) {
@@ -339,8 +426,9 @@ function formatAuditResultsHuman(results, summary) {
       );
     }
   }
+  const cachedSummary = summary.cached > 0 ? `, cached=${summary.cached}` : '';
   lines.push(
-    `Audit Summary: total=${summary.total}, PASS=${summary.pass}, WARN=${summary.warn}, BLOCK=${summary.block}, ERROR=${summary.errors}`
+    `Audit Summary: total=${summary.total}, PASS=${summary.pass}, WARN=${summary.warn}, BLOCK=${summary.block}, ERROR=${summary.errors}${cachedSummary}`
   );
   return lines.join('\n');
 }
@@ -523,6 +611,59 @@ async function interactiveConfigureRunner(home, tui, env) {
         allowEmpty: true,
       });
       if (apiKeyEnv === null) return Boolean(current);
+      const trimmedApiKeyEnv = apiKeyEnv.trim() || null;
+      if (trimmedApiKeyEnv !== null && !ENV_VAR_NAME_RE.test(trimmedApiKeyEnv)) {
+        throw new RsmError(
+          'SECRET_IN_CONFIG',
+          'http.apiKeyEnv must be an environment variable name matching /^[A-Z_][A-Z0-9_]*$/ (never a raw secret)',
+          2
+        );
+      }
+
+      const rawEffort = await tui.input({
+        breadcrumb: 'Configure Model › Local API',
+        prompt: 'Reasoning effort (blank/auto for server default; none/minimal/low/medium/high):',
+        defaultValue: current?.http?.reasoningEffort || '',
+        placeholder: 'auto',
+        allowEmpty: true,
+      });
+      if (rawEffort === null) return Boolean(current);
+      const reasoningEffort = parseReasoningEffortInput(rawEffort, {
+        allowBlank: true,
+        errorCode: 'INVALID_CONFIG',
+      });
+
+      const rawMaxTokens = await tui.input({
+        breadcrumb: 'Configure Model › Local API',
+        prompt: 'Max output tokens (blank/auto for server default):',
+        defaultValue: current?.http?.maxTokens ? String(current.http.maxTokens) : '',
+        placeholder: 'auto',
+        allowEmpty: true,
+      });
+      if (rawMaxTokens === null) return Boolean(current);
+      const maxTokens = parseMaxTokensInput(rawMaxTokens, {
+        allowBlank: true,
+        errorCode: 'INVALID_CONFIG',
+      });
+
+      const currentTempDefault =
+        current?.http && Object.prototype.hasOwnProperty.call(current.http, 'temperature')
+          ? current.http.temperature === null
+            ? 'auto'
+            : String(current.http.temperature)
+          : '';
+      const rawTemp = await tui.input({
+        breadcrumb: 'Configure Model › Local API',
+        prompt: 'Temperature (0..2, blank for 0, or auto to omit):',
+        defaultValue: currentTempDefault,
+        placeholder: '0',
+        allowEmpty: true,
+      });
+      if (rawTemp === null) return Boolean(current);
+      const temperature = parseTemperatureInput(rawTemp, {
+        allowBlank: true,
+        errorCode: 'INVALID_CONFIG',
+      });
 
       const saved = saveConfig(home, {
         mode: 'http',
@@ -531,7 +672,10 @@ async function interactiveConfigureRunner(home, tui, env) {
         http: {
           baseUrl,
           model: selectedModel,
-          apiKeyEnv: apiKeyEnv.trim() || null,
+          apiKeyEnv: trimmedApiKeyEnv,
+          reasoningEffort,
+          maxTokens,
+          temperature,
         },
       });
       await tui.view({
@@ -753,7 +897,7 @@ function buildSkillAuditDetailLines(item, extraWarnings = []) {
   lines.push({ text: `Skill:   ${item.skill}`, tone: 'bold' });
   lines.push({ text: `Verdict: ${item.verdict}`, tone: verdictTone(item.verdict) });
   if (item.mode) {
-    lines.push(`Mode:    ${item.mode}`);
+    lines.push(`Mode:    ${item.mode}${item.cached ? ' (cached)' : ''}`);
   }
   if (item.runner) {
     lines.push(`Runner:  ${item.runner}`);
@@ -853,7 +997,13 @@ function buildSkillAuditDetailLines(item, extraWarnings = []) {
   return lines;
 }
 
-async function runInteractiveBatchAudit(home, tui, env, targetNames, { breadcrumb }) {
+async function runInteractiveBatchAudit(
+  home,
+  tui,
+  env,
+  targetNames,
+  { breadcrumb, useCache = false, force = false }
+) {
   const results = [];
   const warnings = [];
   let emittedWarning = false;
@@ -878,6 +1028,8 @@ async function runInteractiveBatchAudit(home, tui, env, targetNames, { breadcrum
             pathEnv: env.PATH,
             installedSkillsProvider: getInstalledSkillsMetadata,
             signal: progress.signal,
+            useCache,
+            force,
             onProgress: ({ chunkIndex, chunkTotal }) => {
               if (chunkTotal > 1) {
                 progress.setMessage(
@@ -901,7 +1053,9 @@ async function runInteractiveBatchAudit(home, tui, env, targetNames, { breadcrum
             lockUpdateReason: meta.reason,
             error: null,
           });
-          recentLines.push(`  [${res.verdict}] ${sanitizeTerminalText(target)}`);
+          recentLines.push(
+            `  [${res.verdict}] ${sanitizeTerminalText(target)}${res.cached ? ' (cached)' : ''}`
+          );
         } catch (err) {
           if (progress.signal.aborted || err instanceof TuiInterruptError) {
             if (err instanceof TuiInterruptError) throw err;
@@ -922,6 +1076,7 @@ async function runInteractiveBatchAudit(home, tui, env, targetNames, { breadcrum
             lockUpdated: false,
             lockUpdateReason: null,
             warning: null,
+            cached: false,
             error: {
               code: errCode,
               message: errMessage,
@@ -930,7 +1085,8 @@ async function runInteractiveBatchAudit(home, tui, env, targetNames, { breadcrum
           recentLines.push(`  [ERROR] ${sanitizeTerminalText(target)} (${errHint})`);
         }
         const s = summarizeAuditResults(results);
-        const summaryLine = `Completed (${results.length}/${targetNames.length}): PASS ${s.pass} · WARN ${s.warn} · BLOCK ${s.block} · ERROR ${s.errors}`;
+        const cachedPart = s.cached > 0 ? ` · ${s.cached} cached` : '';
+        const summaryLine = `Completed (${results.length}/${targetNames.length}): PASS ${s.pass} · WARN ${s.warn} · BLOCK ${s.block} · ERROR ${s.errors}${cachedPart}`;
         progress.setSummary(summaryLine);
         progress.setLines(recentLines);
       }
@@ -970,7 +1126,8 @@ async function showAuditResultsInteractive(
     const skillWord = curSummary.total === 1 ? 'skill' : 'skills';
     const summarySubtitle =
       `Summary: ${curSummary.total} ${skillWord} · ${curSummary.block} BLOCK · ${curSummary.warn} WARN · ${curSummary.pass} PASS` +
-      (curSummary.errors > 0 ? ` · ${curSummary.errors} ERROR` : '');
+      (curSummary.errors > 0 ? ` · ${curSummary.errors} ERROR` : '') +
+      (curSummary.cached > 0 ? ` · ${curSummary.cached} cached` : '');
 
     const nonErr = sorted.filter((r) => !(r.verdict === 'ERROR' || Boolean(r.error)));
     const maxNameLen = Math.max(0, ...sorted.map((item) => sanitizeTerminalText(item.skill).length));
@@ -981,9 +1138,10 @@ async function showAuditResultsInteractive(
       const isErr = item.verdict === 'ERROR' || Boolean(item.error);
       const collCount = Array.isArray(item.triggerCollisions) ? item.triggerCollisions.length : 0;
       const cleanSkill = sanitizeTerminalText(item.skill);
+      const cachedTag = item.cached ? '  (cached)' : '';
       const stats = isErr
         ? `ERROR: ${item.error?.code ?? 'INTERNAL_ERROR'}`
-        : `HIGH=${String(item.staticHighCount ?? 0).padEnd(maxHighW)}  WARN=${String(item.staticWarnCount ?? 0).padEnd(maxWarnW)}  coll=${collCount}`;
+        : `HIGH=${String(item.staticHighCount ?? 0).padEnd(maxHighW)}  WARN=${String(item.staticWarnCount ?? 0).padEnd(maxWarnW)}  coll=${collCount}${cachedTag}`;
       return {
         id: item.skill,
         tag: verdictTag(item.verdict),
@@ -1060,7 +1218,8 @@ async function interactiveAuditMenu(home, tui, env) {
       subtitle: 'Audit Installed Skills',
       items: [
         { id: 'blind-one', label: 'Audit a single skill' },
-        { id: 'blind-all', label: 'Audit all installed skills' },
+        { id: 'blind-all', label: 'Audit all installed skills', badge: '(skip unchanged)' },
+        { id: 'blind-all-force', label: 'Force re-audit all' },
       ],
       allowBack: true,
       backLabel: 'Back',
@@ -1144,13 +1303,20 @@ async function interactiveAuditMenu(home, tui, env) {
       continue;
     }
 
-    if (choice === 'blind-all') {
+    if (choice === 'blind-all' || choice === 'blind-all-force') {
+      const isForce = choice === 'blind-all-force';
       const { results, warnings, abortError } = await runInteractiveBatchAudit(
         home,
         tui,
         env,
         targets,
-        { breadcrumb: 'Audit Installed Skills' }
+        {
+          breadcrumb: isForce
+            ? 'Audit Installed Skills › Force Re-Audit'
+            : 'Audit Installed Skills',
+          useCache: !isForce,
+          force: isForce,
+        }
       );
       if (abortError) {
         await tui.view({
@@ -1166,6 +1332,8 @@ async function interactiveAuditMenu(home, tui, env) {
           onRetryErrors: (erroredNames) =>
             runInteractiveBatchAudit(home, tui, env, erroredNames, {
               breadcrumb: 'Audit Installed Skills › Retry',
+              useCache: false,
+              force: true,
             }),
         });
       }
@@ -1635,6 +1803,22 @@ export async function runCli(argv = [], io = {}) {
   try {
     const timeoutMs = parseOptionalTimeoutMs(flags.timeoutMs);
 
+    if (flags.force && command !== 'audit') {
+      throw new RsmError('INVALID_USAGE', 'Flag --force is only supported on "rsm audit"', 2);
+    }
+    if (
+      (flags.reasoningEffort !== undefined ||
+        flags.maxTokens !== undefined ||
+        flags.temperature !== undefined) &&
+      command !== 'config'
+    ) {
+      throw new RsmError(
+        'INVALID_USAGE',
+        'Flags --reasoning-effort, --max-tokens, and --temperature are only supported on "rsm config"',
+        2
+      );
+    }
+
     switch (command) {
       case 'list': {
         const res = listSkills(home);
@@ -1836,7 +2020,7 @@ export async function runCli(argv = [], io = {}) {
         if (!flags.all && args.length === 0) {
           throw new RsmError(
             'INVALID_USAGE',
-            'Usage: rsm audit [name... | --all] [--runner <r>] [--print-brief] [--record <file>] [--json]',
+            'Usage: rsm audit [name... | --all] [--runner <r>] [--force] [--print-brief] [--record <file>] [--json]',
             2
           );
         }
@@ -1845,6 +2029,13 @@ export async function runCli(argv = [], io = {}) {
         }
         if (flags.printBrief && hasRecord) {
           throw new RsmError('INVALID_USAGE', 'Cannot combine --print-brief and --record', 2);
+        }
+        if (flags.force && (flags.printBrief || hasRecord)) {
+          throw new RsmError(
+            'INVALID_USAGE',
+            'Cannot combine --force with --print-brief or --record',
+            2
+          );
         }
         if ((flags.printBrief || hasRecord) && hasRunner) {
           throw new RsmError(
@@ -1904,13 +2095,15 @@ export async function runCli(argv = [], io = {}) {
         if (targets.length === 0) {
           const emptyData = {
             mode,
-            summary: { total: 0, pass: 0, warn: 0, block: 0, errors: 0 },
+            summary: { total: 0, pass: 0, warn: 0, block: 0, errors: 0, cached: 0 },
             results: [],
           };
           emitSuccess('audit', emptyData, 'No installed skills found to audit.', { json, stdout });
           return 0;
         }
 
+        const useCache = Boolean(flags.all && !flags.force);
+        const forceAudit = Boolean(flags.force);
         const results = [];
         let emittedWarning = false;
 
@@ -1939,6 +2132,8 @@ export async function runCli(argv = [], io = {}) {
                 env,
                 pathEnv: env.PATH,
                 installedSkillsProvider: getInstalledSkillsMetadata,
+                useCache,
+                force: forceAudit,
               });
               if (res.warning && !json && !emittedWarning) {
                 stderr.write(`${res.warning}\n`);
@@ -1968,6 +2163,7 @@ export async function runCli(argv = [], io = {}) {
               lockUpdated: false,
               lockUpdateReason: null,
               warning: null,
+              cached: false,
               error: {
                 code: err instanceof RsmError ? err.code : 'INTERNAL_ERROR',
                 message: sanitizeTerminalText(err?.message || String(err)),
@@ -2171,11 +2367,16 @@ export async function runCli(argv = [], io = {}) {
       }
 
       case 'config': {
+        const hasHttpTuningFlag =
+          flags.reasoningEffort !== undefined ||
+          flags.maxTokens !== undefined ||
+          flags.temperature !== undefined;
         const hasWriteOnlyFlag =
           flags.mode !== undefined ||
           flags.harness !== undefined ||
           flags.model !== undefined ||
-          flags.timeoutMs !== undefined;
+          flags.timeoutMs !== undefined ||
+          hasHttpTuningFlag;
         const hasMutating =
           hasWriteOnlyFlag ||
           flags.baseUrl !== undefined ||
@@ -2190,7 +2391,7 @@ export async function runCli(argv = [], io = {}) {
         if (flags.detect && hasWriteOnlyFlag) {
           throw new RsmError(
             'INVALID_USAGE',
-            'Cannot combine --detect with configuration write flags (--mode, --harness, --model, --timeout-ms)',
+            'Cannot combine --detect with configuration write flags (--mode, --harness, --model, --timeout-ms, --reasoning-effort, --max-tokens, --temperature)',
             2
           );
         }
@@ -2247,6 +2448,13 @@ export async function runCli(argv = [], io = {}) {
 
         let nextConfig;
         if (mode === 'cli') {
+          if (hasHttpTuningFlag) {
+            throw new RsmError(
+              'INVALID_USAGE',
+              'Flags --reasoning-effort, --max-tokens, and --temperature are only valid for HTTP mode (--mode http)',
+              2
+            );
+          }
           if (flags.harness !== undefined && flags.harness.trim().length === 0) {
             throw new RsmError('INVALID_USAGE', 'Flag --harness must not be empty', 2);
           }
@@ -2284,6 +2492,20 @@ export async function runCli(argv = [], io = {}) {
               2
             );
           }
+          const reasoningEffort =
+            flags.reasoningEffort !== undefined
+              ? parseReasoningEffortInput(flags.reasoningEffort)
+              : (existing?.http?.reasoningEffort ?? null);
+          const maxTokens =
+            flags.maxTokens !== undefined
+              ? parseMaxTokensInput(flags.maxTokens)
+              : (existing?.http?.maxTokens ?? null);
+          const temperature =
+            flags.temperature !== undefined
+              ? parseTemperatureInput(flags.temperature)
+              : (existing?.http && Object.prototype.hasOwnProperty.call(existing.http, 'temperature')
+                  ? existing.http.temperature
+                  : 0);
           nextConfig = {
             mode: 'http',
             timeoutMs: timeoutMs ?? existing?.timeoutMs ?? DEFAULT_TIMEOUT_MS,
@@ -2293,6 +2515,9 @@ export async function runCli(argv = [], io = {}) {
               model,
               apiKeyEnv:
                 flags.apiKeyEnv !== undefined ? flags.apiKeyEnv : existing?.http?.apiKeyEnv ?? null,
+              reasoningEffort,
+              maxTokens,
+              temperature,
             },
           };
         }
