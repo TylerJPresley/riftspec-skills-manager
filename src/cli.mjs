@@ -1,6 +1,5 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -10,6 +9,7 @@ import {
   sanitizeTerminalText,
   validateSkillName,
 } from './paths.mjs';
+import { TuiInterruptError, createTuiSession } from './tui.mjs';
 import { checkUpdates, isRemoteGitUrl, stageSource } from './intake.mjs';
 import {
   CLI_ADAPTERS,
@@ -338,188 +338,310 @@ function formatAuditResultsHuman(results, summary) {
   return lines.join('\n');
 }
 
-function createPrompter(stdin, stdout) {
-  const rl = readline.createInterface({
-    input: stdin,
-    output: stdout,
-    terminal: false,
-  });
-  const queue = [];
-  const waiters = [];
-  let closed = false;
-
-  rl.on('line', (line) => {
-    if (waiters.length > 0) {
-      waiters.shift()(line);
-    } else {
-      queue.push(line);
-    }
-  });
-  rl.on('close', () => {
-    closed = true;
-    while (waiters.length > 0) {
-      waiters.shift()(null);
-    }
-  });
-
-  return {
-    ask(promptText) {
-      stdout.write(promptText);
-      if (queue.length > 0) {
-        return Promise.resolve(queue.shift());
-      }
-      if (closed) {
-        return Promise.resolve(null);
-      }
-      return new Promise((resolve) => {
-        waiters.push(resolve);
-      });
-    },
-    close() {
-      rl.close();
-    },
-  };
+function formatIsolationBadge(isolationLevel) {
+  if (isolationLevel === 'toolless-http') return '[safest · no tools]';
+  if (isolationLevel === 'tool-disabled-cli') return '[safe · no tools]';
+  if (isolationLevel === 'cli-best-effort') return '[warning · tools active]';
+  return `[${sanitizeTerminalText(String(isolationLevel || 'unknown'))}]`;
 }
 
-async function interactiveConfigureRunner(home, prompter, stdout, env) {
+function buildStatusSummary(home) {
+  let model = 'not configured';
+  try {
+    const cfg = loadConfig(home);
+    if (cfg?.mode === 'http') {
+      model = `${cfg.http?.model || 'http'} (Local API)`;
+    } else if (cfg?.mode === 'cli') {
+      const harness = cfg.cli?.harness || 'cli';
+      model = cfg.cli?.model ? `${harness} (${cfg.cli.model})` : `${harness} (default)`;
+    }
+  } catch {
+    // Keep fallback status
+  }
+
+  let tracked = 0;
+  let unmanaged = 0;
+  try {
+    const listed = listSkills(home);
+    tracked = listed.tracked.length;
+    unmanaged = listed.untracked.length;
+  } catch {
+    // Keep zero counts
+  }
+
+  return { model, tracked, unmanaged };
+}
+
+function listSkillsWithBackups(home) {
+  const layout = getLayout(home);
+  if (!fs.existsSync(layout.backupsDir)) return [];
+  const names = new Set();
+  for (const entry of fs.readdirSync(layout.backupsDir)) {
+    const match = /^([a-z0-9][a-z0-9_-]{0,63})-\d{8}T\d{6}Z(?:-\d+)?$/.exec(entry);
+    if (!match) continue;
+    const full = path.join(layout.backupsDir, entry);
+    try {
+      if (fs.lstatSync(full).isDirectory()) {
+        names.add(match[1]);
+      }
+    } catch {
+      // Ignore unreadable backup entry
+    }
+  }
+  return [...names].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+async function interactiveConfigureRunner(home, tui, env) {
   const current = loadConfig(home);
+  const details = [];
   if (current) {
     const iso =
       current.mode === 'http'
         ? 'toolless-http'
         : CLI_ADAPTERS[current.cli?.harness]?.isolationLevel ?? 'unknown';
-    stdout.write(
-      `Current runner: mode=${current.mode}, isolationLevel=${iso}` +
-        (current.mode === 'cli'
-          ? `, harness=${current.cli?.harness}${current.cli?.model ? `, model=${current.cli.model}` : ''}`
-          : `, baseUrl=${current.http?.baseUrl}, model=${current.http?.model}`) +
-        '\n'
-    );
-  } else {
-    stdout.write('First-run setup: no vetting runner configured yet.\n');
-  }
-
-  const detected = await detectRunners({ pathEnv: env.PATH, env });
-  const availableCli = detected.filter((r) => r.mode === 'cli' && r.available);
-
-  stdout.write('Detected local runners (prefer toolless-http or tool-disabled-cli):\n');
-  if (availableCli.length === 0) {
-    stdout.write('  (No supported CLI harnesses detected on $PATH)\n');
-  } else {
-    availableCli.forEach((r, idx) => {
-      stdout.write(`  ${idx + 1}. ${r.id} [${r.isolationLevel}] (${r.executablePath})\n`);
-    });
-  }
-  stdout.write('  h. Configure local OpenAI-compatible HTTP endpoint [toolless-http]\n');
-
-  const choice = await prompter.ask('Select runner (number or "h" for HTTP, blank cancels): ');
-  if (choice === null) return false;
-  const trimmed = choice.trim();
-  if (!trimmed) return Boolean(current);
-
-  if (trimmed.toLowerCase() === 'h') {
-    const rawUrl = await prompter.ask('HTTP base URL (e.g. http://127.0.0.1:11434): ');
-    if (rawUrl === null || !rawUrl.trim()) return Boolean(current);
-    const probe = await detectRunners({
-      pathEnv: '',
-      httpBaseUrl: rawUrl.trim(),
-      env,
-    });
-    const httpProbe = probe.find((r) => r.id === 'http');
-    if (httpProbe?.available && httpProbe.models.length > 0) {
-      stdout.write(`Detected HTTP models: ${httpProbe.models.join(', ')}\n`);
-    } else if (httpProbe && !httpProbe.available) {
-      stdout.write(`Note: HTTP probe did not list models (${httpProbe.error || 'unreachable'}); you can still enter a model name.\n`);
+    const badge = formatIsolationBadge(iso);
+    if (current.mode === 'cli') {
+      details.push(
+        `Current runner: ${current.cli?.harness}${current.cli?.model ? ` (${current.cli.model})` : ' (default)'} ${badge}`
+      );
+    } else {
+      details.push(
+        `Current runner: Local API (${current.http?.baseUrl} · ${current.http?.model}) ${badge}`
+      );
     }
-    const model = await prompter.ask('Model name: ');
-    if (model === null || !model.trim()) return Boolean(current);
-    const apiKeyEnv = await prompter.ask('API key env var name (optional, blank for none): ');
+  } else {
+    details.push('First-run setup: no vetting runner configured yet.');
+  }
+
+  const detected = await tui.withSpinner(
+    { breadcrumb: current ? 'Configure Model' : 'First-Run Setup', message: 'Detecting local vetting runners...' },
+    () => detectRunners({ pathEnv: env.PATH, env })
+  );
+  const availableCli = detected.filter((r) => r.mode === 'cli' && r.available);
+  if (availableCli.length === 0) {
+    details.push('No supported CLI harnesses detected on $PATH.');
+  }
+
+  const items = [
+    {
+      id: '__http__',
+      label: 'Local API server (Ollama / vLLM / LM Studio)',
+      badge: formatIsolationBadge('toolless-http'),
+    },
+    ...availableCli.map((r) => ({
+      id: r.id,
+      label: r.id,
+      badge: formatIsolationBadge(r.isolationLevel),
+    })),
+  ];
+
+  const choice = await tui.select({
+    breadcrumb: current ? 'Configure Model' : 'First-Run Setup',
+    subtitle: 'Choose a vetting runner (strictly non-executing runners preferred):',
+    details,
+    items,
+    allowBack: true,
+    backLabel: current ? 'Back' : 'Skip',
+  });
+  if (choice === null) return Boolean(current);
+
+  if (choice === '__http__') {
+    const rawUrl = await tui.input({
+      breadcrumb: 'Configure Model › Local API',
+      subtitle: 'Configure local OpenAI-compatible HTTP server [safest · no tools]',
+      prompt: 'Server base URL:',
+      defaultValue: current?.http?.baseUrl || '',
+      placeholder: 'http://127.0.0.1:11434',
+      allowEmpty: false,
+    });
+    if (rawUrl === null || !rawUrl.trim()) return Boolean(current);
+    const baseUrl = rawUrl.trim();
+
+    const probe = await tui.withSpinner(
+      { breadcrumb: 'Configure Model › Local API', message: `Probing ${baseUrl}/v1/models...` },
+      () => detectRunners({ pathEnv: '', httpBaseUrl: baseUrl, env })
+    );
+    const httpProbe = probe.find((r) => r.id === 'http');
+    const probedModels =
+      httpProbe?.available && Array.isArray(httpProbe.models) ? httpProbe.models : [];
+
+    let selectedModel = null;
+    if (probedModels.length > 0) {
+      const modelPick = await tui.select({
+        breadcrumb: 'Configure Model › Local API',
+        subtitle: `Select a model from ${baseUrl}:`,
+        items: [
+          ...probedModels.map((m) => ({ id: m, label: m })),
+          { id: '__custom__', label: 'Enter custom model name...' },
+        ],
+        allowBack: true,
+        backLabel: 'Cancel',
+      });
+      if (modelPick === null) return Boolean(current);
+      if (modelPick === '__custom__') {
+        const customModel = await tui.input({
+          breadcrumb: 'Configure Model › Local API',
+          prompt: 'Model name:',
+          allowEmpty: false,
+        });
+        if (customModel === null || !customModel.trim()) return Boolean(current);
+        selectedModel = customModel.trim();
+      } else {
+        selectedModel = modelPick;
+      }
+    } else {
+      const probeNote =
+        httpProbe && !httpProbe.available
+          ? `Could not list models (${httpProbe.error || 'unreachable'}); enter a model name manually.`
+          : 'No models returned by /v1/models; enter a model name manually.';
+      const customModel = await tui.input({
+        breadcrumb: 'Configure Model › Local API',
+        details: [probeNote],
+        prompt: 'Model name:',
+        defaultValue: current?.http?.model || '',
+        allowEmpty: false,
+      });
+      if (customModel === null || !customModel.trim()) return Boolean(current);
+      selectedModel = customModel.trim();
+    }
+
+    const apiKeyEnv = await tui.input({
+      breadcrumb: 'Configure Model › Local API',
+      prompt: 'API key env var (optional):',
+      defaultValue: current?.http?.apiKeyEnv || '',
+      placeholder: 'Leave blank for none',
+      allowEmpty: true,
+    });
     if (apiKeyEnv === null) return Boolean(current);
 
     const saved = saveConfig(home, {
       mode: 'http',
       timeoutMs: current?.timeoutMs ?? 120_000,
       http: {
-        baseUrl: rawUrl.trim(),
-        model: model.trim(),
+        baseUrl,
+        model: selectedModel,
         apiKeyEnv: apiKeyEnv.trim() || null,
       },
     });
-    stdout.write(`Saved HTTP runner [toolless-http]: ${saved.http.baseUrl} (${saved.http.model})\n`);
-    return true;
-  }
-
-  const idx = Number.parseInt(trimmed, 10) - 1;
-  if (Number.isInteger(idx) && idx >= 0 && idx < availableCli.length) {
-    const chosen = availableCli[idx];
-    if (chosen.isolationLevel === 'cli-best-effort') {
-      stdout.write(`${getBestEffortWarning(chosen.id)}\n`);
-    }
-    const model = await prompter.ask(`Optional model override for ${chosen.id} (blank for default): `);
-    if (model === null) return Boolean(current);
-
-    const saved = saveConfig(home, {
-      mode: 'cli',
-      timeoutMs: current?.timeoutMs ?? 120_000,
-      cli: {
-        harness: chosen.id,
-        model: model.trim() || null,
-        customArgs: current?.cli?.harness === chosen.id ? current.cli.customArgs ?? null : null,
-      },
+    await tui.view({
+      breadcrumb: 'Configure Model',
+      subtitle: 'Configuration saved',
+      lines: [
+        `Saved Local API runner ${formatIsolationBadge('toolless-http')}: ${saved.http.baseUrl} (${saved.http.model})`,
+      ],
     });
-    stdout.write(`Saved CLI runner [${chosen.isolationLevel}]: ${saved.cli.harness}\n`);
     return true;
   }
 
-  stdout.write('Invalid runner selection.\n');
-  return Boolean(current);
+  const chosen = availableCli.find((r) => r.id === choice);
+  if (!chosen) return Boolean(current);
+
+  const saved = saveConfig(home, {
+    mode: 'cli',
+    timeoutMs: current?.timeoutMs ?? 120_000,
+    cli: {
+      harness: chosen.id,
+      model: null,
+      customArgs: current?.cli?.harness === chosen.id ? current.cli.customArgs ?? null : null,
+    },
+  });
+  const lines = [];
+  if (chosen.isolationLevel === 'cli-best-effort') {
+    lines.push(getBestEffortWarning(chosen.id));
+  }
+  lines.push(
+    `Saved CLI runner ${formatIsolationBadge(chosen.isolationLevel)}: ${saved.cli.harness} (default model)`
+  );
+  await tui.view({
+    breadcrumb: 'Configure Model',
+    subtitle: 'Configuration saved',
+    lines,
+  });
+  return true;
 }
 
-async function interactiveStageVetAndApprove(home, source, { subpath = null }, prompter, stdout, env) {
-  let staged = stageSource(home, {
-    source,
-    subpath,
-    installedSkillsProvider: getInstalledSkillsMetadata,
-  });
+async function interactiveStageVetAndApprove(home, source, { subpath = null }, tui, env) {
+  let staged = await tui.withSpinner(
+    { breadcrumb: 'Add Skills', message: `Staging ${sanitizeTerminalText(source)}...` },
+    () =>
+      stageSource(home, {
+        source,
+        subpath,
+        installedSkillsProvider: getInstalledSkillsMetadata,
+      })
+  );
 
   if (staged.status === 'multiple') {
-    stdout.write('Multiple skill packages discovered:\n');
-    staged.packages.forEach((p, idx) => {
-      stdout.write(
-        `  ${idx + 1}. ${sanitizeTerminalText(p.name || '(unnamed)')} [${sanitizeTerminalText(p.subpath)}] — ${sanitizeTerminalText(p.description)}\n`
-      );
+    const pickedSubpath = await tui.select({
+      breadcrumb: 'Add Skills › Choose Package',
+      subtitle: 'Multiple skill packages discovered:',
+      items: staged.packages.map((p) => ({
+        id: p.subpath,
+        label: p.name || '(unnamed)',
+        badge: `[${p.subpath}]`,
+        description: p.description,
+      })),
+      allowBack: true,
+      backLabel: 'Cancel',
     });
-    const pick = await prompter.ask('Select package number (blank cancels): ');
-    if (pick === null || !pick.trim()) return;
-    const pIdx = Number.parseInt(pick.trim(), 10) - 1;
-    if (!Number.isInteger(pIdx) || pIdx < 0 || pIdx >= staged.packages.length) {
-      stdout.write('Invalid package selection.\n');
-      return;
-    }
-    staged = stageSource(home, {
-      source,
-      subpath: staged.packages[pIdx].subpath,
-      installedSkillsProvider: getInstalledSkillsMetadata,
-    });
+    if (pickedSubpath === null) return;
+    staged = await tui.withSpinner(
+      { breadcrumb: 'Add Skills', message: `Staging ${sanitizeTerminalText(pickedSubpath)}...` },
+      () =>
+        stageSource(home, {
+          source,
+          subpath: pickedSubpath,
+          installedSkillsProvider: getInstalledSkillsMetadata,
+        })
+    );
   }
 
-  stdout.write(`${formatStagedHuman(staged)}\n`);
+  await tui.view({
+    breadcrumb: 'Add Skills › Staged',
+    subtitle: `Staged ${staged.name}`,
+    lines: formatStagedHuman(staged).split('\n'),
+  });
 
-  let audit = null;
-  const wantVet = await prompter.ask('Run blind model vetting now? (yes/no): ');
-  if (wantVet === null) return;
-  if (/^y(?:es)?$/i.test(wantVet.trim())) {
-    audit = await vetStandalone(home, staged.name, { env, pathEnv: env.PATH });
-    if (audit.warning) stdout.write(`${audit.warning}\n`);
-    stdout.write(`Audit Verdict: ${audit.verdict} (${audit.auditFile})\n`);
-  } else {
-    stdout.write(`Skipped vetting. Run "rsm vet ${staged.name}" before applying.\n`);
+  const wantVet = await tui.confirm({
+    breadcrumb: 'Add Skills › Vet',
+    subtitle: `Staged ${staged.name} (${staged.digest})`,
+    details: [
+      `Static scan: BLOCK=${staged.staticScan.blockCount}, WARN=${staged.staticScan.warnCount}`,
+      `Trigger collisions: ${staged.triggerCollisions.length}`,
+    ],
+    message: 'Run blind model vetting now?',
+    defaultYes: true,
+  });
+  if (!wantVet) {
+    await tui.view({
+      breadcrumb: 'Add Skills',
+      lines: [`Skipped vetting. Run "rsm vet ${staged.name}" before applying.`],
+    });
     return;
   }
 
-  const approve = await prompter.ask(`Apply ${staged.name} at ${staged.digest}? (yes/no): `);
-  if (approve === null || !/^y(?:es)?$/i.test(approve.trim())) {
-    stdout.write('Apply cancelled.\n');
+  const audit = await tui.withSpinner(
+    { breadcrumb: 'Add Skills › Vet', message: `Running blind model vet for ${staged.name}...` },
+    () => vetStandalone(home, staged.name, { env, pathEnv: env.PATH })
+  );
+
+  const auditDetails = [];
+  if (audit.warning) auditDetails.push(audit.warning);
+  auditDetails.push(`Audit Verdict: ${audit.verdict} (${audit.auditFile})`);
+  auditDetails.push(`Digest: ${staged.digest}`);
+
+  const approve = await tui.confirm({
+    breadcrumb: 'Add Skills › Approve',
+    subtitle: `Review ${staged.name}`,
+    details: auditDetails,
+    message: `Apply ${staged.name} at ${staged.digest}?`,
+    defaultYes: false,
+  });
+  if (!approve) {
+    await tui.view({
+      breadcrumb: 'Add Skills',
+      lines: ['Apply cancelled.'],
+    });
     return;
   }
 
@@ -527,11 +649,17 @@ async function interactiveStageVetAndApprove(home, source, { subpath = null }, p
   let reason = null;
   const isBlocked = audit.verdict === 'BLOCK' || staged.staticScan.blockCount > 0;
   if (isBlocked) {
-    const overrideInput = await prompter.ask(
-      'Audit verdict is BLOCK. Enter override reason to proceed (blank cancels): '
-    );
+    const overrideInput = await tui.input({
+      breadcrumb: 'Add Skills › BLOCK Override',
+      subtitle: 'Audit verdict is BLOCK. Explicit override reason is required.',
+      prompt: 'Override reason (blank or Esc cancels):',
+      allowEmpty: true,
+    });
     if (overrideInput === null || !overrideInput.trim()) {
-      stdout.write('BLOCK override cancelled; skill was not applied.\n');
+      await tui.view({
+        breadcrumb: 'Add Skills',
+        lines: ['BLOCK override cancelled; skill was not applied.'],
+      });
       return;
     }
     allowBlock = true;
@@ -543,107 +671,108 @@ async function interactiveStageVetAndApprove(home, source, { subpath = null }, p
     allowBlock,
     reason,
   });
-  stdout.write(
-    `Applied ${applied.name} at ${applied.commit}` +
-      (applied.backupId ? ` (backup: ${applied.backupId})` : '') +
-      '\n'
-  );
+  await tui.view({
+    breadcrumb: 'Add Skills',
+    subtitle: 'Skill applied',
+    lines: [
+      `Applied ${applied.name} at ${applied.commit}` +
+        (applied.backupId ? ` (backup: ${applied.backupId})` : ''),
+    ],
+  });
 }
 
-async function interactiveAuditMenu(home, prompter, stdout, env) {
+async function interactiveAuditMenu(home, tui, env) {
   while (true) {
-    stdout.write(
-      [
-        '',
-        'Audit Installed Skills',
-        '1. Fast static scan (all installed skills)',
-        '2. Full blind model audit (single skill)',
-        '3. Full blind model audit (all installed skills)',
-        '0. Back',
-        '',
-      ].join('\n')
-    );
-    const choice = await prompter.ask('Choose audit mode: ');
+    const choice = await tui.select({
+      breadcrumb: 'Manage Skills › Audit Installed Skills',
+      subtitle: 'Audit Installed Skills',
+      items: [
+        { id: 'static-all', label: 'Fast static scan (all installed skills)' },
+        { id: 'blind-one', label: 'Full blind model audit (single skill)' },
+        { id: 'blind-all', label: 'Full blind model audit (all installed skills)' },
+      ],
+      allowBack: true,
+      backLabel: 'Back',
+    });
     if (choice === null) return;
-    const c = choice.trim().toLowerCase();
-    if (c === '' || c === '0' || c === 'q') return;
-
-    if (c !== '1' && c !== '2' && c !== '3') {
-      stdout.write('Invalid choice.\n');
-      continue;
-    }
 
     const targets = listInstalledAuditTargets(home);
     if (targets.length === 0) {
-      stdout.write('No installed skills found to audit.\n');
-      continue;
-    }
-
-    if (c === '1') {
-      const results = [];
-      for (const target of targets) {
-        try {
-          const res = auditInstalledStatic(home, target, {
-            installedSkillsProvider: getInstalledSkillsMetadata,
-          });
-          results.push({
-            ...res,
-            lockUpdated: false,
-            lockUpdateReason: 'static-only',
-            error: null,
-          });
-        } catch (err) {
-          results.push({
-            skill: target,
-            verdict: 'ERROR',
-            mode: 'static-only',
-            staticOnly: true,
-            auditFile: null,
-            lockUpdated: false,
-            lockUpdateReason: null,
-            warning: null,
-            error: {
-              code: err instanceof RsmError ? err.code : 'INTERNAL_ERROR',
-              message: sanitizeTerminalText(err?.message || String(err)),
-            },
-          });
-        }
-      }
-      const summary = summarizeAuditResults(results);
-      stdout.write(`${formatAuditResultsHuman(results, summary)}\n`);
-      continue;
-    }
-
-    if (c === '2') {
-      targets.forEach((name, idx) => {
-        stdout.write(`  ${idx + 1}. ${sanitizeTerminalText(name)}\n`);
+      await tui.view({
+        breadcrumb: 'Audit Installed Skills',
+        lines: ['No installed skills found to audit.'],
       });
-      const pick = await prompter.ask('Select skill number or name (blank cancels): ');
-      if (pick === null) return;
-      const trimmed = pick.trim();
-      if (!trimmed) continue;
+      continue;
+    }
 
-      let selected;
-      if (/^\d+$/.test(trimmed)) {
-        const idx = Number(trimmed) - 1;
-        if (idx < 0 || idx >= targets.length) {
-          stdout.write('Invalid selection.\n');
-          continue;
+    if (choice === 'static-all') {
+      const results = await tui.withSpinner(
+        {
+          breadcrumb: 'Audit Installed Skills',
+          message: `Scanning ${targets.length} installed skill(s)...`,
+        },
+        async () => {
+          const out = [];
+          for (const target of targets) {
+            try {
+              const res = auditInstalledStatic(home, target, {
+                installedSkillsProvider: getInstalledSkillsMetadata,
+              });
+              out.push({
+                ...res,
+                lockUpdated: false,
+                lockUpdateReason: 'static-only',
+                error: null,
+              });
+            } catch (err) {
+              out.push({
+                skill: target,
+                verdict: 'ERROR',
+                mode: 'static-only',
+                staticOnly: true,
+                auditFile: null,
+                lockUpdated: false,
+                lockUpdateReason: null,
+                warning: null,
+                error: {
+                  code: err instanceof RsmError ? err.code : 'INTERNAL_ERROR',
+                  message: sanitizeTerminalText(err?.message || String(err)),
+                },
+              });
+            }
+          }
+          return out;
         }
-        selected = targets[idx];
-      } else {
-        selected = trimmed;
-      }
+      );
+      const summary = summarizeAuditResults(results);
+      await tui.view({
+        breadcrumb: 'Audit Installed Skills',
+        subtitle: 'Static Scan Results',
+        lines: formatAuditResultsHuman(results, summary).split('\n'),
+      });
+      continue;
+    }
+
+    if (choice === 'blind-one') {
+      const selected = await tui.select({
+        breadcrumb: 'Audit Installed Skills › Single Skill',
+        subtitle: 'Select an installed skill to audit:',
+        items: targets.map((name) => ({ id: name, label: name })),
+        allowBack: true,
+        backLabel: 'Cancel',
+      });
+      if (selected === null) continue;
 
       try {
-        const res = await auditInstalledStandalone(home, selected, {
-          env,
-          pathEnv: env.PATH,
-          installedSkillsProvider: getInstalledSkillsMetadata,
-        });
-        if (res.warning) {
-          stdout.write(`${res.warning}\n`);
-        }
+        const res = await tui.withSpinner(
+          { breadcrumb: 'Audit Installed Skills', message: `Auditing ${selected}...` },
+          () =>
+            auditInstalledStandalone(home, selected, {
+              env,
+              pathEnv: env.PATH,
+              installedSkillsProvider: getInstalledSkillsMetadata,
+            })
+        );
         const meta = recordAuditMetadata(home, selected, {
           auditFile: res.auditFile,
           auditVerdict: res.verdict,
@@ -656,131 +785,241 @@ async function interactiveAuditMenu(home, prompter, stdout, env) {
           error: null,
         };
         const summary = summarizeAuditResults([item]);
-        stdout.write(`${formatAuditResultsHuman([item], summary)}\n`);
-        stdout.write(
-          `Lock metadata: ${meta.updated ? 'updated' : `unchanged (${meta.reason})`}\n`
-        );
+        const lines = [];
+        if (res.warning) lines.push(res.warning);
+        lines.push(...formatAuditResultsHuman([item], summary).split('\n'));
+        lines.push(`Lock metadata: ${meta.updated ? 'updated' : `unchanged (${meta.reason})`}`);
+        await tui.view({
+          breadcrumb: 'Audit Installed Skills',
+          subtitle: `Audit Result: ${selected}`,
+          lines,
+        });
       } catch (err) {
+        if (err instanceof TuiInterruptError) throw err;
         const code = err instanceof RsmError ? err.code : 'INTERNAL_ERROR';
-        stdout.write(`Error [${code}]: ${sanitizeTerminalText(err?.message || String(err))}\n`);
+        await tui.view({
+          breadcrumb: 'Audit Installed Skills',
+          lines: [`Error [${code}]: ${sanitizeTerminalText(err?.message || String(err))}`],
+        });
       }
       continue;
     }
 
-    if (c === '3') {
+    if (choice === 'blind-all') {
       const results = [];
+      const warnings = [];
       let emittedWarning = false;
-      let aborted = false;
-      for (const target of targets) {
-        try {
-          const res = await auditInstalledStandalone(home, target, {
-            env,
-            pathEnv: env.PATH,
-            installedSkillsProvider: getInstalledSkillsMetadata,
-          });
-          if (res.warning && !emittedWarning) {
-            stdout.write(`${res.warning}\n`);
-            emittedWarning = true;
+      let abortError = null;
+      await tui.withSpinner(
+        {
+          breadcrumb: 'Audit Installed Skills',
+          message: `Auditing ${targets.length} installed skill(s)...`,
+        },
+        async () => {
+          for (const target of targets) {
+            try {
+              const res = await auditInstalledStandalone(home, target, {
+                env,
+                pathEnv: env.PATH,
+                installedSkillsProvider: getInstalledSkillsMetadata,
+              });
+              if (res.warning && !emittedWarning) {
+                warnings.push(res.warning);
+                emittedWarning = true;
+              }
+              const meta = recordAuditMetadata(home, target, {
+                auditFile: res.auditFile,
+                auditVerdict: res.verdict,
+                expectedDigest: res.digest,
+              });
+              results.push({
+                ...res,
+                lockUpdated: meta.updated,
+                lockUpdateReason: meta.reason,
+                error: null,
+              });
+            } catch (err) {
+              if (err instanceof TuiInterruptError) throw err;
+              if (err instanceof RsmError && ABORT_AUDIT_CODES.has(err.code)) {
+                abortError = `Error [${err.code}]: ${sanitizeTerminalText(err.message)}`;
+                break;
+              }
+              results.push({
+                skill: target,
+                verdict: 'ERROR',
+                mode: 'standalone',
+                staticOnly: false,
+                auditFile: null,
+                lockUpdated: false,
+                lockUpdateReason: null,
+                warning: null,
+                error: {
+                  code: err instanceof RsmError ? err.code : 'INTERNAL_ERROR',
+                  message: sanitizeTerminalText(err?.message || String(err)),
+                },
+              });
+            }
           }
-          const meta = recordAuditMetadata(home, target, {
-            auditFile: res.auditFile,
-            auditVerdict: res.verdict,
-            expectedDigest: res.digest,
-          });
-          results.push({
-            ...res,
-            lockUpdated: meta.updated,
-            lockUpdateReason: meta.reason,
-            error: null,
-          });
-        } catch (err) {
-          if (err instanceof RsmError && ABORT_AUDIT_CODES.has(err.code)) {
-            stdout.write(`Error [${err.code}]: ${sanitizeTerminalText(err.message)}\n`);
-            aborted = true;
-            break;
-          }
-          results.push({
-            skill: target,
-            verdict: 'ERROR',
-            mode: 'standalone',
-            staticOnly: false,
-            auditFile: null,
-            lockUpdated: false,
-            lockUpdateReason: null,
-            warning: null,
-            error: {
-              code: err instanceof RsmError ? err.code : 'INTERNAL_ERROR',
-              message: sanitizeTerminalText(err?.message || String(err)),
-            },
-          });
         }
-      }
-      if (!aborted) {
+      );
+      if (abortError) {
+        await tui.view({
+          breadcrumb: 'Audit Installed Skills',
+          lines: [abortError],
+        });
+      } else {
         const summary = summarizeAuditResults(results);
-        stdout.write(`${formatAuditResultsHuman(results, summary)}\n`);
+        await tui.view({
+          breadcrumb: 'Audit Installed Skills',
+          subtitle: 'Full Audit Results',
+          lines: [...warnings, ...formatAuditResultsHuman(results, summary).split('\n')],
+        });
       }
     }
   }
 }
 
-async function interactiveManageMenu(home, prompter, stdout, env) {
+async function interactiveManageMenu(home, tui, env) {
   while (true) {
-    stdout.write(
-      [
-        '',
-        'Manage Skills',
-        '1. List tracked and unmanaged skills',
-        '2. Verify integrity',
-        '3. Audit installed skills',
-        '4. Adopt existing unmanaged skills',
-        '5. Rollback a skill',
-        '6. Remove a skill',
-        '0. Back',
-        '',
-      ].join('\n')
-    );
-    const choice = await prompter.ask('Choose an option: ');
+    const choice = await tui.select({
+      breadcrumb: 'Manage Skills',
+      items: [
+        { id: 'list', label: 'List tracked and unmanaged skills' },
+        { id: 'verify', label: 'Verify integrity' },
+        { id: 'audit', label: 'Audit installed skills' },
+        { id: 'adopt', label: 'Adopt existing unmanaged skills' },
+        { id: 'rollback', label: 'Rollback a skill' },
+        { id: 'remove', label: 'Remove a skill' },
+      ],
+      allowBack: true,
+      backLabel: 'Back',
+    });
     if (choice === null) return;
-    const c = choice.trim().toLowerCase();
-    if (c === '0' || c === 'q' || c === '') return;
 
     try {
-      if (c === '1') {
+      if (choice === 'list') {
         const res = listSkills(home);
-        stdout.write(`Tracked (${res.tracked.length}): ${res.tracked.map((s) => `${s.name}[${s.auditVerdict}]`).join(', ') || 'none'}\n`);
-        stdout.write(`Unmanaged (${res.untracked.length}): ${res.untracked.join(', ') || 'none'}\n`);
-      } else if (c === '2') {
+        const lines = [
+          `Tracked (${res.tracked.length}): ${res.tracked.map((s) => `${s.name}[${s.auditVerdict}]`).join(', ') || 'none'}`,
+          `Unmanaged (${res.untracked.length}): ${res.untracked.join(', ') || 'none'}`,
+        ];
+        await tui.view({
+          breadcrumb: 'Manage Skills › List',
+          subtitle: 'Installed Skills',
+          lines,
+        });
+      } else if (choice === 'verify') {
         const res = verifySkills(home);
-        stdout.write(`Verify: ${res.ok ? 'OK' : 'DRIFT/MISSING'} (${res.results.length} tracked, ${res.untracked.length} unmanaged)\n`);
-        for (const r of res.results) {
-          stdout.write(`  - ${r.name}: ${r.status}\n`);
-        }
-      } else if (c === '3') {
-        await interactiveAuditMenu(home, prompter, stdout, env);
-      } else if (c === '4') {
+        const lines = [
+          `Verify: ${res.ok ? 'OK' : 'DRIFT/MISSING'} (${res.results.length} tracked, ${res.untracked.length} unmanaged)`,
+          ...res.results.map((r) => `  - ${r.name}: ${r.status}`),
+        ];
+        await tui.view({
+          breadcrumb: 'Manage Skills › Verify',
+          subtitle: 'Integrity Verification',
+          lines,
+        });
+      } else if (choice === 'audit') {
+        await interactiveAuditMenu(home, tui, env);
+      } else if (choice === 'adopt') {
         const res = adoptSkills(home, { all: true });
-        stdout.write(`Adopted ${res.adopted.length} skill(s); skipped ${res.skipped.length} already-tracked.\n`);
-      } else if (c === '5') {
-        const name = await prompter.ask('Skill name to rollback: ');
-        if (!name || !name.trim()) continue;
-        const backups = listBackups(home, name.trim());
-        if (backups.length === 0) {
-          stdout.write(`No backups available for '${name.trim()}'.\n`);
+        await tui.view({
+          breadcrumb: 'Manage Skills › Adopt',
+          lines: [
+            `Adopted ${res.adopted.length} skill(s); skipped ${res.skipped.length} already-tracked.`,
+          ],
+        });
+      } else if (choice === 'rollback') {
+        const skillsWithBackups = listSkillsWithBackups(home);
+        if (skillsWithBackups.length === 0) {
+          await tui.view({
+            breadcrumb: 'Manage Skills › Rollback',
+            lines: ['No backups available for any skill.'],
+          });
           continue;
         }
-        stdout.write(`Available backups: ${backups.join(', ')}\n`);
-        const rb = rollbackSkill(home, name.trim());
-        stdout.write(`Rolled back ${rb.name} to ${rb.restoredBackup}\n`);
-      } else if (c === '6') {
-        const name = await prompter.ask('Skill name to remove: ');
-        if (!name || !name.trim()) continue;
-        const rem = removeSkill(home, name.trim());
-        stdout.write(`Removed ${rem.name}${rem.backupId ? ` (backup: ${rem.backupId})` : ''}\n`);
-      } else {
-        stdout.write('Invalid choice.\n');
+        const skillName = await tui.select({
+          breadcrumb: 'Manage Skills › Rollback',
+          subtitle: 'Select a skill to roll back:',
+          items: skillsWithBackups.map((n) => ({
+            id: n,
+            label: n,
+            badge: `${listBackups(home, n).length} backup(s)`,
+          })),
+          allowBack: true,
+          backLabel: 'Cancel',
+        });
+        if (skillName === null) continue;
+        const backups = [...listBackups(home, skillName)].reverse();
+        if (backups.length === 0) {
+          await tui.view({
+            breadcrumb: 'Manage Skills › Rollback',
+            lines: [`No backups available for '${skillName}'.`],
+          });
+          continue;
+        }
+        const backupId = await tui.select({
+          breadcrumb: 'Manage Skills › Rollback',
+          subtitle: `Select a backup snapshot for ${skillName} (newest first):`,
+          items: backups.map((b, i) => ({
+            id: b,
+            label: b,
+            badge: i === 0 ? 'latest' : undefined,
+          })),
+          allowBack: true,
+          backLabel: 'Cancel',
+        });
+        if (backupId === null) continue;
+        const confirmed = await tui.confirm({
+          breadcrumb: 'Manage Skills › Rollback',
+          message: `Roll back ${skillName} to ${backupId}?`,
+          defaultYes: false,
+        });
+        if (!confirmed) continue;
+        const rb = rollbackSkill(home, skillName, { backup: backupId });
+        await tui.view({
+          breadcrumb: 'Manage Skills › Rollback',
+          lines: [`Rolled back ${rb.name} to ${rb.restoredBackup}`],
+        });
+      } else if (choice === 'remove') {
+        const listed = listSkills(home);
+        const candidates = [
+          ...listed.tracked.map((s) => ({ id: s.name, label: s.name, badge: 'tracked' })),
+          ...listed.untracked.map((u) => ({ id: u, label: u, badge: 'unmanaged' })),
+        ].sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
+        if (candidates.length === 0) {
+          await tui.view({
+            breadcrumb: 'Manage Skills › Remove',
+            lines: ['No installed or tracked skills found to remove.'],
+          });
+          continue;
+        }
+        const skillName = await tui.select({
+          breadcrumb: 'Manage Skills › Remove',
+          subtitle: 'Select a skill to remove:',
+          items: candidates,
+          allowBack: true,
+          backLabel: 'Cancel',
+        });
+        if (skillName === null) continue;
+        const confirmed = await tui.confirm({
+          breadcrumb: 'Manage Skills › Remove',
+          message: `Remove skill '${skillName}'? (A backup snapshot will be saved if files exist)`,
+          defaultYes: false,
+        });
+        if (!confirmed) continue;
+        const rem = removeSkill(home, skillName);
+        await tui.view({
+          breadcrumb: 'Manage Skills › Remove',
+          lines: [`Removed ${rem.name}${rem.backupId ? ` (backup: ${rem.backupId})` : ''}`],
+        });
       }
     } catch (err) {
-      stdout.write(`Error: ${sanitizeTerminalText(err?.message || String(err))}\n`);
+      if (err instanceof TuiInterruptError) throw err;
+      await tui.view({
+        breadcrumb: 'Manage Skills › Error',
+        lines: [`Error: ${sanitizeTerminalText(err?.message || String(err))}`],
+      });
     }
   }
 }
@@ -792,85 +1031,109 @@ function resolveMaybeLocalSource(raw, cwd) {
   return path.resolve(cwd, raw);
 }
 
-async function runInteractiveMenu(home, { stdin, stdout, env, cwd }) {
-  const prompter = createPrompter(stdin, stdout);
+async function runInteractiveMenu(home, { stdin, stdout, env, cwd, isTTY }) {
+  const version = getPackageVersion();
+  const tui = createTuiSession({
+    stdin,
+    stdout,
+    env,
+    isTTY,
+    version,
+    getStatus: () => buildStatusSummary(home),
+  });
+
+  tui.enter();
   try {
     if (!loadConfig(home)) {
-      await interactiveConfigureRunner(home, prompter, stdout, env);
+      await interactiveConfigureRunner(home, tui, env);
     }
 
     while (true) {
-      stdout.write(
-        [
-          '',
-          'Riftspec Skills Manager',
-          '1. Add Skills',
-          '2. Update Skills',
-          '3. Manage Skills',
-          '4. Configure Model',
-          '0. Exit',
-          '',
-        ].join('\n')
-      );
-
-      const choice = await prompter.ask('Select an option: ');
+      const choice = await tui.select({
+        breadcrumb: 'Main Menu',
+        items: [
+          { id: 'add', label: 'Add Skills' },
+          { id: 'update', label: 'Update Skills' },
+          { id: 'manage', label: 'Manage Skills' },
+          { id: 'config', label: 'Configure Model' },
+        ],
+        allowBack: true,
+        backLabel: 'Exit',
+      });
       if (choice === null) break;
-      const c = choice.trim().toLowerCase();
-      if (c === '0' || c === 'q') break;
 
       try {
-        if (c === '1') {
-          const src = await prompter.ask('Git URL or local path (blank cancels): ');
+        if (choice === 'add') {
+          const src = await tui.input({
+            breadcrumb: 'Add Skills',
+            prompt: 'Git URL or local path:',
+            placeholder: 'https://github.com/org/repo.git or ./path/to/skill',
+            allowEmpty: false,
+          });
           if (src === null || !src.trim()) continue;
           await interactiveStageVetAndApprove(
             home,
             resolveMaybeLocalSource(src.trim(), cwd),
             {},
-            prompter,
-            stdout,
+            tui,
             env
           );
-        } else if (c === '2') {
+        } else if (choice === 'update') {
           const lock = readLock(home);
-          const updates = checkUpdates(Object.values(lock.skills));
+          const entries = Object.values(lock.skills);
+          const updates = await tui.withSpinner(
+            { breadcrumb: 'Update Skills', message: 'Checking tracked skills for updates...' },
+            () => checkUpdates(entries)
+          );
           const available = updates.filter((u) => u.status === 'update-available');
           if (available.length === 0) {
-            stdout.write('All tracked skills are up to date.\n');
+            await tui.view({
+              breadcrumb: 'Update Skills',
+              lines: ['All tracked skills are up to date.'],
+            });
             continue;
           }
-          available.forEach((u, idx) => {
-            stdout.write(`  ${idx + 1}. ${u.name}: ${u.currentCommit} -> ${u.latestCommit}\n`);
+          const pickedName = await tui.select({
+            breadcrumb: 'Update Skills',
+            subtitle: 'Select a skill to update:',
+            items: available.map((u) => ({
+              id: u.name,
+              label: u.name,
+              description: `${u.currentCommit} -> ${u.latestCommit}`,
+            })),
+            allowBack: true,
+            backLabel: 'Back',
           });
-          const pick = await prompter.ask('Select skill number to update (blank cancels): ');
-          if (pick === null || !pick.trim()) continue;
-          const idx = Number.parseInt(pick.trim(), 10) - 1;
-          if (!Number.isInteger(idx) || idx < 0 || idx >= available.length) {
-            stdout.write('Invalid selection.\n');
-            continue;
-          }
-          const entry = lock.skills[available[idx].name];
+          if (pickedName === null) continue;
+          const entry = lock.skills[pickedName];
           await interactiveStageVetAndApprove(
             home,
             entry.source,
             { subpath: entry.subpath },
-            prompter,
-            stdout,
+            tui,
             env
           );
-        } else if (c === '3') {
-          await interactiveManageMenu(home, prompter, stdout, env);
-        } else if (c === '4') {
-          await interactiveConfigureRunner(home, prompter, stdout, env);
-        } else {
-          stdout.write('Invalid selection.\n');
+        } else if (choice === 'manage') {
+          await interactiveManageMenu(home, tui, env);
+        } else if (choice === 'config') {
+          await interactiveConfigureRunner(home, tui, env);
         }
       } catch (err) {
-        stdout.write(`Error: ${sanitizeTerminalText(err?.message || String(err))}\n`);
+        if (err instanceof TuiInterruptError) throw err;
+        await tui.view({
+          breadcrumb: 'Error',
+          lines: [`Error: ${sanitizeTerminalText(err?.message || String(err))}`],
+        });
       }
     }
     return 0;
+  } catch (err) {
+    if (err instanceof TuiInterruptError) {
+      return err.exitCode;
+    }
+    throw err;
   } finally {
-    prompter.close();
+    tui.exit();
   }
 }
 
@@ -933,7 +1196,7 @@ export async function runCli(argv = [], io = {}) {
       );
       return emitFailure('rsm', err, { json, stdout, stderr });
     }
-    return runInteractiveMenu(home, { stdin, stdout, env, cwd });
+    return runInteractiveMenu(home, { stdin, stdout, env, cwd, isTTY });
   }
 
   try {
