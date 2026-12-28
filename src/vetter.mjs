@@ -17,10 +17,13 @@ import { inspectInstalledSkill, readStagedPackage } from './intake.mjs';
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 const DEFAULT_HTTP_PROBE_TIMEOUT_MS = 3_000;
+export const DEFAULT_MAX_CHUNK_BYTES = 180_000;
 const MAX_CLI_BUFFER = 16 * 1024 * 1024;
 const VERDICT_RANK = Object.freeze({ PASS: 1, WARN: 2, BLOCK: 3 });
 const SECRET_KEY_RE = /^(?:api_?key|token|secret|password|authorization)$/i;
 const ENV_VAR_NAME_RE = /^[A-Z_][A-Z0-9_]*$/;
+const STANDALONE_VERDICT_RE =
+  /^(?:#{1,6}[ \t]+)?(?:\*{2}|__|`)?VERDICT(?:\*{2}|__|`)?:(?:\*{2}|__|`)?[ \t]*(?:\*{2}|__|`)?(PASS|WARN|BLOCK)(?:\*{2}|__|`)?[ \t]*$/;
 
 export const ISOLATION_RANK = Object.freeze({
   'toolless-http': 1,
@@ -409,19 +412,34 @@ export function saveConfig(home, config) {
   return normalized;
 }
 
-export function buildBlindBrief(stagedPkg, files = []) {
+function renderBriefPayload(stagedPkg, entries, { chunkIndex = null, chunkTotal = null, findingsOverride = null } = {}) {
   const nonce = crypto.randomBytes(8).toString('hex');
-  const sortedFiles = [...files].sort((a, b) => compareLex(a.relPath, b.relPath));
-
   const staticScan = stagedPkg.staticScan ?? { highCount: 0, warnCount: 0, findings: [] };
-  const highCount = staticScan.highCount ?? staticScan.blockCount ?? 0;
-  const warnCount = staticScan.warnCount ?? 0;
+  const activeFindings =
+    findingsOverride !== null
+      ? findingsOverride
+      : Array.isArray(staticScan.findings)
+        ? staticScan.findings
+        : [];
+  const highCount =
+    findingsOverride !== null
+      ? activeFindings.filter((f) => f.severity === 'HIGH').length
+      : (staticScan.highCount ?? staticScan.blockCount ?? 0);
+  const warnCount =
+    findingsOverride !== null
+      ? activeFindings.filter((f) => f.severity === 'WARN').length
+      : (staticScan.warnCount ?? 0);
   const staticLines =
-    Array.isArray(staticScan.findings) && staticScan.findings.length > 0
-      ? staticScan.findings.map(
+    activeFindings.length > 0
+      ? activeFindings.map(
           (f) => `- [${f.severity}] ${f.ruleId} at ${f.file}:${f.line} — ${f.excerpt}`
         )
       : ['- None'];
+
+  const chunkMetaLines =
+    chunkIndex !== null && chunkTotal !== null && chunkTotal > 1
+      ? [`- Chunk: ${chunkIndex}/${chunkTotal}`]
+      : [];
 
   const headerLines = [
     '# Riftspec Skills Manager — Blind Security Review Brief',
@@ -448,6 +466,7 @@ export function buildBlindBrief(stagedPkg, files = []) {
     `- Origin: ${stagedPkg.origin ?? 'staged'}`,
     `- Subpath: ${stagedPkg.subpath ?? '.'}`,
     `- Description: ${stagedPkg.description ?? ''}`,
+    ...chunkMetaLines,
     '',
     `## Internal Static Risk-Signal Context (HIGH: ${highCount}, WARN: ${warnCount})`,
     ...staticLines,
@@ -456,8 +475,9 @@ export function buildBlindBrief(stagedPkg, files = []) {
     '',
   ];
 
-  const fileBlocks = sortedFiles.map((f) => {
-    const startFence = `<<<UNTRUSTED_SKILL_FILE_${nonce} path="${f.relPath}" sha256="${f.sha256}">>>`;
+  const fileBlocks = entries.map((f) => {
+    const pathLabel = f.displayPath ?? f.relPath;
+    const startFence = `<<<UNTRUSTED_SKILL_FILE_${nonce} path="${pathLabel}" sha256="${f.sha256}">>>`;
     const endFence = `<<<END_UNTRUSTED_SKILL_FILE_${nonce}>>>`;
     const body = f.isBinary
       ? `[BINARY FILE omitted: ${f.byteLength ?? 0} bytes]`
@@ -471,6 +491,192 @@ export function buildBlindBrief(stagedPkg, files = []) {
     skill: stagedPkg.name,
     digest: stagedPkg.digest,
   };
+}
+
+export function buildBlindBrief(stagedPkg, files = []) {
+  const sortedFiles = [...files].sort((a, b) => compareLex(a.relPath, b.relPath));
+  return renderBriefPayload(stagedPkg, sortedFiles);
+}
+
+function formatEntryBody(f) {
+  return f.isBinary
+    ? `[BINARY FILE omitted: ${f.byteLength ?? 0} bytes]`
+    : String(f.content ?? '');
+}
+
+function splitLongLineUtf8(line, maxBytes) {
+  const parts = [];
+  let cur = '';
+  let curBytes = 0;
+  for (const ch of line) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (curBytes > 0 && curBytes + chBytes > maxBytes) {
+      parts.push(cur);
+      cur = ch;
+      curBytes = chBytes;
+    } else {
+      cur += ch;
+      curBytes += chBytes;
+    }
+  }
+  if (cur.length > 0 || parts.length === 0) {
+    parts.push(cur);
+  }
+  return parts;
+}
+
+function sliceFileEntryToBudget(f, maxChunkBytes) {
+  const body = formatEntryBody(f);
+  const bodyBytes = Buffer.byteLength(body, 'utf8');
+  if (f.isBinary || bodyBytes <= maxChunkBytes) {
+    return [
+      {
+        ...f,
+        displayPath: f.relPath,
+        payloadBytes: bodyBytes,
+        startLine: null,
+        endLine: null,
+      },
+    ];
+  }
+
+  const lines = body.split('\n');
+  const pieces = [];
+  let curLines = [];
+  let curBytes = 0;
+  let sliceStart = 1;
+
+  const flush = (endLine) => {
+    if (curLines.length === 0) return;
+    const text = curLines.join('\n');
+    pieces.push({
+      ...f,
+      content: text,
+      displayPath: `${f.relPath} (lines ${sliceStart}-${endLine})`,
+      payloadBytes: Buffer.byteLength(text, 'utf8'),
+      startLine: sliceStart,
+      endLine,
+    });
+    curLines = [];
+    curBytes = 0;
+  };
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const lineNum = i + 1;
+    const line = lines[i];
+    const lineBytes = Buffer.byteLength(line, 'utf8');
+    const sepBytes = curLines.length > 0 ? 1 : 0;
+
+    if (lineBytes > maxChunkBytes) {
+      flush(lineNum - 1);
+      const segs = splitLongLineUtf8(line, maxChunkBytes);
+      for (const seg of segs) {
+        pieces.push({
+          ...f,
+          content: seg,
+          displayPath: `${f.relPath} (lines ${lineNum}-${lineNum})`,
+          payloadBytes: Buffer.byteLength(seg, 'utf8'),
+          startLine: lineNum,
+          endLine: lineNum,
+        });
+      }
+      sliceStart = lineNum + 1;
+      continue;
+    }
+
+    if (curLines.length > 0 && curBytes + sepBytes + lineBytes > maxChunkBytes) {
+      flush(lineNum - 1);
+      sliceStart = lineNum;
+    }
+
+    curLines.push(line);
+    curBytes += (curLines.length > 1 ? 1 : 0) + lineBytes;
+  }
+
+  flush(lines.length);
+  return pieces;
+}
+
+export function buildBlindBriefChunks(stagedPkg, files = [], { maxChunkBytes = DEFAULT_MAX_CHUNK_BYTES } = {}) {
+  const budget =
+    Number.isFinite(Number(maxChunkBytes)) && Number(maxChunkBytes) > 0
+      ? Math.floor(Number(maxChunkBytes))
+      : DEFAULT_MAX_CHUNK_BYTES;
+  const sortedFiles = [...files].sort((a, b) => compareLex(a.relPath, b.relPath));
+
+  let totalBytes = 0;
+  for (const f of sortedFiles) {
+    totalBytes += Buffer.byteLength(formatEntryBody(f), 'utf8');
+  }
+
+  if (totalBytes <= budget) {
+    const single = renderBriefPayload(stagedPkg, sortedFiles);
+    return [
+      {
+        ...single,
+        chunkIndex: 1,
+        chunkTotal: 1,
+        filePaths: sortedFiles.map((f) => f.relPath),
+      },
+    ];
+  }
+
+  const pieces = [];
+  for (const f of sortedFiles) {
+    pieces.push(...sliceFileEntryToBudget(f, budget));
+  }
+
+  const buckets = [];
+  let curBucket = [];
+  let curBytes = 0;
+  for (const piece of pieces) {
+    if (curBucket.length > 0 && curBytes + piece.payloadBytes > budget) {
+      buckets.push(curBucket);
+      curBucket = [piece];
+      curBytes = piece.payloadBytes;
+    } else {
+      curBucket.push(piece);
+      curBytes += piece.payloadBytes;
+    }
+  }
+  if (curBucket.length > 0) {
+    buckets.push(curBucket);
+  }
+
+  const allFilePaths = new Set(sortedFiles.map((f) => f.relPath));
+  const allFindings = Array.isArray(stagedPkg.staticScan?.findings)
+    ? stagedPkg.staticScan.findings
+    : [];
+  const chunkTotal = buckets.length;
+
+  return buckets.map((bucketEntries, idx) => {
+    const chunkIndex = idx + 1;
+    const chunkFindings = allFindings.filter((finding) => {
+      if (!allFilePaths.has(finding.file)) {
+        return chunkIndex === 1;
+      }
+      return bucketEntries.some((entry) => {
+        if (entry.relPath !== finding.file) return false;
+        if (entry.startLine !== null && entry.endLine !== null && Number.isInteger(finding.line)) {
+          return finding.line >= entry.startLine && finding.line <= entry.endLine;
+        }
+        return true;
+      });
+    });
+
+    const rendered = renderBriefPayload(stagedPkg, bucketEntries, {
+      chunkIndex,
+      chunkTotal,
+      findingsOverride: chunkFindings,
+    });
+
+    return {
+      ...rendered,
+      chunkIndex,
+      chunkTotal,
+      filePaths: bucketEntries.map((e) => e.displayPath),
+    };
+  });
 }
 
 export function printBrief(home, name) {
@@ -488,7 +694,7 @@ export function parseVerdict(text) {
   }
   const matches = [];
   for (const line of text.split(/\r?\n/)) {
-    const m = /^VERDICT:\s*(PASS|WARN|BLOCK)\s*$/.exec(line);
+    const m = STANDALONE_VERDICT_RE.exec(line);
     if (m) matches.push(m[1]);
   }
   if (matches.length === 0) {
@@ -820,12 +1026,16 @@ async function invokeCliRunner(
           );
           return;
         }
-        finish(resolve, Buffer.concat(stdoutChunks).toString('utf8'));
+        finish(resolve, {
+          stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+          stderr: Buffer.concat(stderrChunks).toString('utf8').trim(),
+        });
       });
     });
 
     return {
-      output: stdoutText,
+      output: stdoutText.stdout,
+      stderr: stdoutText.stderr,
       runner: `cli:${harness}${cliConfig.model ? `#${cliConfig.model}` : ''}`,
       isolationLevel: adapter.isolationLevel,
       warning: adapter.isolationLevel === 'cli-best-effort' ? getBestEffortWarning(harness) : null,
@@ -1038,10 +1248,139 @@ function writeCanonicalAudit(home, { staged, verdict, modelVerdict, runner, isol
   };
 }
 
+function truncateDiagnostic(str, maxLen = 240) {
+  const cleaned = String(str ?? '').replace(/\s+/g, ' ').trim();
+  if (cleaned.length <= maxLen) return cleaned;
+  return `${cleaned.slice(0, maxLen - 3)}...`;
+}
+
+async function invokeStandaloneChunkWithRetry(
+  spec,
+  brief,
+  { timeoutMs, env, pathEnv, signal, maxRetries = 1 }
+) {
+  const retries =
+    Number.isInteger(maxRetries) && maxRetries >= 0 ? maxRetries : 1;
+
+  let lastErr = null;
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    if (signal?.aborted) {
+      throw new RsmError('RUNNER_FAILED', 'Standalone vetting aborted', 1);
+    }
+
+    const runRes =
+      spec.mode === 'http'
+        ? await invokeHttpRunner(spec.http, brief, { timeoutMs, env, signal })
+        : await invokeCliRunner(spec.cli, brief, { timeoutMs, env, pathEnv, signal });
+
+    const trimmedOut = typeof runRes.output === 'string' ? runRes.output.trim() : '';
+    if (trimmedOut.length === 0) {
+      const stderrSnippet = truncateDiagnostic(runRes.stderr);
+      lastErr = new RsmError(
+        'INVALID_VERDICT',
+        stderrSnippet
+          ? `Empty runner output; stderr: ${stderrSnippet}`
+          : 'Empty runner output; missing top-level VERDICT line',
+        1
+      );
+      if (attempt < retries && !signal?.aborted) {
+        continue;
+      }
+      throw lastErr;
+    }
+
+    const verdict = parseVerdict(runRes.output);
+    return {
+      ...runRes,
+      verdict,
+    };
+  }
+
+  throw lastErr;
+}
+
+async function runChunkedStandaloneReview(
+  pkg,
+  spec,
+  { timeoutMs, env, pathEnv, signal, maxChunkBytes, maxRetries, onProgress }
+) {
+  const chunks = buildBlindBriefChunks(pkg, pkg.packageFiles, { maxChunkBytes });
+  let aggregateVerdict = 'PASS';
+  let runnerName = null;
+  let isolationLevel = null;
+  let warning = null;
+  const chunkOutputs = [];
+
+  for (const chunk of chunks) {
+    if (signal?.aborted) {
+      throw new RsmError('RUNNER_FAILED', 'Standalone vetting aborted', 1);
+    }
+    if (typeof onProgress === 'function') {
+      onProgress({
+        chunkIndex: chunk.chunkIndex,
+        chunkTotal: chunk.chunkTotal,
+        fileCount: chunk.filePaths.length,
+      });
+    }
+
+    const res = await invokeStandaloneChunkWithRetry(spec, chunk.brief, {
+      timeoutMs,
+      env,
+      pathEnv,
+      signal,
+      maxRetries,
+    });
+
+    if (VERDICT_RANK[res.verdict] > VERDICT_RANK[aggregateVerdict]) {
+      aggregateVerdict = res.verdict;
+    }
+    runnerName = res.runner;
+    isolationLevel = res.isolationLevel;
+    if (!warning && res.warning) {
+      warning = res.warning;
+    }
+    chunkOutputs.push({
+      chunkIndex: chunk.chunkIndex,
+      filePaths: chunk.filePaths,
+      output: res.output,
+    });
+  }
+
+  const reportBody =
+    chunks.length === 1
+      ? chunkOutputs[0].output
+      : `VERDICT: ${aggregateVerdict}\n\n${chunkOutputs
+          .map(
+            (co) =>
+              `### Chunk ${co.chunkIndex}/${chunks.length} (${co.filePaths.join(', ')})\n\n${co.output.trim()}`
+          )
+          .join('\n\n')}`;
+
+  return {
+    verdict: aggregateVerdict,
+    modelVerdict: aggregateVerdict,
+    runner: runnerName,
+    isolationLevel,
+    warning,
+    reportBody,
+    nonce: chunks[0].nonce,
+    chunkCount: chunks.length,
+  };
+}
+
 export async function vetStandalone(
   home,
   name,
-  { runner = null, timeoutMs = null, env = process.env, pathEnv = null, signal = null } = {}
+  {
+    runner = null,
+    timeoutMs = null,
+    env = process.env,
+    pathEnv = null,
+    signal = null,
+    maxChunkBytes = DEFAULT_MAX_CHUNK_BYTES,
+    maxRetries = 1,
+    onProgress = null,
+  } = {}
 ) {
   validateSkillName(name);
   const staged = readStagedPackage(home, name);
@@ -1052,38 +1391,31 @@ export async function vetStandalone(
   const config = loadConfig(home);
   const spec = resolveRunnerSpec(config, runner);
   const effectiveTimeoutMs = timeoutMs ?? config?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const briefObj = buildBlindBrief(staged, staged.packageFiles);
 
-  const runRes =
-    spec.mode === 'http'
-      ? await invokeHttpRunner(spec.http, briefObj.brief, {
-          timeoutMs: effectiveTimeoutMs,
-          env,
-          signal,
-        })
-      : await invokeCliRunner(spec.cli, briefObj.brief, {
-          timeoutMs: effectiveTimeoutMs,
-          env,
-          pathEnv,
-          signal,
-        });
-
-  const modelVerdict = parseVerdict(runRes.output);
-  const verdict = modelVerdict;
+  const review = await runChunkedStandaloneReview(staged, spec, {
+    timeoutMs: effectiveTimeoutMs,
+    env,
+    pathEnv,
+    signal,
+    maxChunkBytes,
+    maxRetries,
+    onProgress,
+  });
 
   const saved = writeCanonicalAudit(home, {
     staged,
-    verdict,
-    modelVerdict,
-    runner: runRes.runner,
-    isolationLevel: runRes.isolationLevel,
-    reportBody: runRes.output,
+    verdict: review.verdict,
+    modelVerdict: review.modelVerdict,
+    runner: review.runner,
+    isolationLevel: review.isolationLevel,
+    reportBody: review.reportBody,
   });
 
   return {
     ...saved,
-    warning: runRes.warning ?? null,
-    nonce: briefObj.nonce,
+    chunkCount: review.chunkCount,
+    warning: review.warning ?? null,
+    nonce: review.nonce,
   };
 }
 
@@ -1215,42 +1547,38 @@ export async function auditInstalledStandalone(
     pathEnv = null,
     installedSkillsProvider = null,
     signal = null,
+    maxChunkBytes = DEFAULT_MAX_CHUNK_BYTES,
+    maxRetries = 1,
+    onProgress = null,
   } = {}
 ) {
   const snapshot = inspectInstalledSkill(home, name, { installedSkillsProvider });
   const config = loadConfig(home);
   const spec = resolveRunnerSpec(config, runner);
   const effectiveTimeoutMs = timeoutMs ?? config?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const briefObj = buildBlindBrief(snapshot, snapshot.packageFiles);
 
-  const runRes =
-    spec.mode === 'http'
-      ? await invokeHttpRunner(spec.http, briefObj.brief, {
-          timeoutMs: effectiveTimeoutMs,
-          env,
-          signal,
-        })
-      : await invokeCliRunner(spec.cli, briefObj.brief, {
-          timeoutMs: effectiveTimeoutMs,
-          env,
-          pathEnv,
-          signal,
-        });
-
-  const modelVerdict = parseVerdict(runRes.output);
-  const verdict = modelVerdict;
+  const review = await runChunkedStandaloneReview(snapshot, spec, {
+    timeoutMs: effectiveTimeoutMs,
+    env,
+    pathEnv,
+    signal,
+    maxChunkBytes,
+    maxRetries,
+    onProgress,
+  });
 
   const saved = writeCanonicalAudit(home, {
     staged: snapshot,
-    verdict,
-    modelVerdict,
-    runner: runRes.runner,
-    isolationLevel: runRes.isolationLevel,
-    reportBody: runRes.output,
+    verdict: review.verdict,
+    modelVerdict: review.modelVerdict,
+    runner: review.runner,
+    isolationLevel: review.isolationLevel,
+    reportBody: review.reportBody,
   });
 
   return {
     ...saved,
+    chunkCount: review.chunkCount,
     treeDigest: snapshot.treeDigest,
     sourceType: snapshot.sourceType,
     subpath: snapshot.subpath,
@@ -1260,8 +1588,8 @@ export async function auditInstalledStandalone(
     verifyStatus: snapshot.verifyStatus,
     staticScan: snapshot.staticScan,
     triggerCollisions: snapshot.triggerCollisions,
-    warning: runRes.warning ?? null,
-    nonce: briefObj.nonce,
+    warning: review.warning ?? null,
+    nonce: review.nonce,
   };
 }
 

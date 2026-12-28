@@ -643,7 +643,18 @@ async function interactiveStageVetAndApprove(
   const audit = await tui.withSpinner(
     { breadcrumb: `${flowLabel} › Vet`, message: `Running blind model vet for ${staged.name}...` },
     (progress) =>
-      vetStandalone(home, staged.name, { env, pathEnv: env.PATH, signal: progress.signal })
+      vetStandalone(home, staged.name, {
+        env,
+        pathEnv: env.PATH,
+        signal: progress.signal,
+        onProgress: ({ chunkIndex, chunkTotal }) => {
+          if (chunkTotal > 1) {
+            progress.setMessage(
+              `Running blind model vet for ${staged.name} (chunk ${chunkIndex}/${chunkTotal})...`
+            );
+          }
+        },
+      })
   );
 
   const auditDetails = [];
@@ -948,6 +959,11 @@ async function interactiveAuditMenu(home, tui, env) {
               pathEnv: env.PATH,
               installedSkillsProvider: getInstalledSkillsMetadata,
               signal: progress.signal,
+              onProgress: ({ chunkIndex, chunkTotal }) => {
+                if (chunkTotal > 1) {
+                  progress.setMessage(`Auditing ${selected} (chunk ${chunkIndex}/${chunkTotal})...`);
+                }
+              },
             })
         );
         const meta = recordAuditMetadata(home, selected, {
@@ -1015,6 +1031,13 @@ async function interactiveAuditMenu(home, tui, env) {
                 pathEnv: env.PATH,
                 installedSkillsProvider: getInstalledSkillsMetadata,
                 signal: progress.signal,
+                onProgress: ({ chunkIndex, chunkTotal }) => {
+                  if (chunkTotal > 1) {
+                    progress.setMessage(
+                      `[${idx + 1}/${targets.length}] Auditing ${target} (chunk ${chunkIndex}/${chunkTotal})...`
+                    );
+                  }
+                },
               });
               if (res.warning && !emittedWarning) {
                 warnings.push(res.warning);
@@ -1041,6 +1064,9 @@ async function interactiveAuditMenu(home, tui, env) {
                 abortError = `Error [${err.code}]: ${sanitizeTerminalText(err.message)}`;
                 break;
               }
+              const errCode = err instanceof RsmError ? err.code : 'INTERNAL_ERROR';
+              const errMessage = sanitizeTerminalText(err?.message || String(err));
+              const errHint = /timed out/i.test(errMessage) ? 'timeout' : errCode;
               results.push({
                 skill: target,
                 verdict: 'ERROR',
@@ -1050,15 +1076,16 @@ async function interactiveAuditMenu(home, tui, env) {
                 lockUpdateReason: null,
                 warning: null,
                 error: {
-                  code: err instanceof RsmError ? err.code : 'INTERNAL_ERROR',
-                  message: sanitizeTerminalText(err?.message || String(err)),
+                  code: errCode,
+                  message: errMessage,
                 },
               });
-              recentLines.push(`  [ERROR] ${sanitizeTerminalText(target)}`);
+              recentLines.push(`  [ERROR] ${sanitizeTerminalText(target)} (${errHint})`);
             }
             const s = summarizeAuditResults(results);
             const summaryLine = `Completed (${results.length}/${targets.length}): PASS ${s.pass} · WARN ${s.warn} · BLOCK ${s.block} · ERROR ${s.errors}`;
-            progress.setLines([summaryLine, ...recentLines.slice(-12)]);
+            progress.setSummary(summaryLine);
+            progress.setLines(recentLines);
           }
         }
       );

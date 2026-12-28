@@ -1063,6 +1063,7 @@ export function createTuiSession({
   async function withSpinner({ breadcrumb = '', message = 'Working...' } = {}, asyncFn) {
     const ac = new AbortController();
     let currentMessage = sanitizeTerminalText(message);
+    let summaryLine = '';
     let progressLines = [];
     let active = true;
 
@@ -1074,6 +1075,10 @@ export function createTuiSession({
           if (!active) return;
           currentMessage = sanitizeTerminalText(String(msg ?? ''));
           stdout.write(`${currentMessage}\n`);
+        },
+        setSummary(line) {
+          if (!active) return;
+          summaryLine = line ? sanitizeTerminalText(String(line)).split(/\r?\n/)[0] : '';
         },
         setLines(lines) {
           if (!active) return;
@@ -1133,17 +1138,27 @@ export function createTuiSession({
       const elapsedSec = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
       const glyph = colorOn ? palette.cyan(frames[frameIdx]) : frames[frameIdx];
       const headerLine = `${glyph} ${currentMessage} ${palette.dim(`(${elapsedSec}s)`)}`;
-      const maxProgress = Math.max(0, chrome.bodyHeight - 1);
-      const visibleProgress =
-        maxProgress === 0
-          ? []
-          : progressLines.length <= maxProgress
-            ? progressLines
-            : progressLines.slice(-maxProgress);
+      const topLines = summaryLine ? [headerLine, summaryLine] : [headerLine];
+      const maxProgress = Math.max(0, chrome.bodyHeight - topLines.length);
+      let visibleProgress;
+      if (maxProgress === 0) {
+        visibleProgress = [];
+      } else if (progressLines.length <= maxProgress) {
+        visibleProgress = progressLines;
+      } else if (maxProgress === 1) {
+        visibleProgress = progressLines.slice(-1);
+      } else {
+        const shownCount = maxProgress - 1;
+        const hiddenCount = progressLines.length - shownCount;
+        visibleProgress = [
+          palette.dim(`  … +${hiddenCount} earlier`),
+          ...progressLines.slice(-shownCount),
+        ];
+      }
 
       writeFrame({
         headerLines: chrome.headerLines,
-        bodyLines: [headerLine, ...visibleProgress],
+        bodyLines: [...topLines, ...visibleProgress],
         indicatorLine: null,
         bottomRule: chrome.bottomRule,
         footerLine: chrome.footerLine,
@@ -1157,6 +1172,11 @@ export function createTuiSession({
       setMessage(msg) {
         if (!active) return;
         currentMessage = sanitizeTerminalText(String(msg ?? ''));
+        render();
+      },
+      setSummary(line) {
+        if (!active) return;
+        summaryLine = line ? sanitizeTerminalText(String(line)).split(/\r?\n/)[0] : '';
         render();
       },
       setLines(lines) {

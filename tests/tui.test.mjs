@@ -1018,3 +1018,58 @@ test('tui: select() omits 1.-9. prefixes and quick-pick on lists > 9 items, keep
   assert.equal(/\x1b/.test(fb.getOutput()), false);
   assert.match(fb.getOutput(), /1\. \[WARN\] \s+alpha\s+HIGH=0  WARN=1  coll=0/);
 });
+
+test('tui: withSpinner pins progress.setSummary(), renders full terminal height without 12-line cap, and shows dim … +N earlier only on genuine overflow', async () => {
+  // 1. Tall terminal (30 rows): 18 lines + pinned summary all fit with ZERO "… +N earlier" indicator
+  const tallTty = makeRawTty(80, 30);
+  const tallSess = createTuiSession({
+    stdin: tallTty.stdin,
+    stdout: tallTty.stdout,
+    env: { TERM: 'xterm-256color', NO_COLOR: '' },
+    isTTY: true,
+    signalTarget: new EventEmitter(),
+  });
+  tallSess.enter();
+  try {
+    await tallSess.withSpinner({ breadcrumb: 'Audit', message: '[18/18] Auditing...' }, async (progress) => {
+      assert.equal(typeof progress.setSummary, 'function');
+      progress.setSummary('Completed (18/18): PASS 18 · WARN 0 · BLOCK 0 · ERROR 0');
+      progress.setLines(Array.from({ length: 18 }, (_, i) => `  [PASS] skill-${String(i + 1).padStart(2, '0')}`));
+    });
+  } finally {
+    tallSess.exit();
+  }
+  const tallLastFrame = stripAnsi(tallTty.getFrames().at(-1));
+  assert.ok(tallLastFrame.includes('Completed (18/18): PASS 18'));
+  assert.ok(tallLastFrame.includes('  [PASS] skill-01'), 'all 18 lines should fit on 30-row terminal');
+  assert.ok(tallLastFrame.includes('  [PASS] skill-18'));
+  assert.equal(tallLastFrame.includes('earlier'), false, 'must not show overflow indicator when all lines fit');
+
+  // 2. Short terminal (14 rows -> maxRows=13, bodyHeight=8 -> header+summary=2 -> 6 rows left -> "… +5 earlier" + latest 5)
+  const shortTty = makeRawTty(80, 14);
+  const shortSess = createTuiSession({
+    stdin: shortTty.stdin,
+    stdout: shortTty.stdout,
+    env: { TERM: 'xterm-256color', NO_COLOR: '' },
+    isTTY: true,
+    signalTarget: new EventEmitter(),
+  });
+  shortSess.enter();
+  try {
+    await shortSess.withSpinner({ breadcrumb: 'Audit', message: '[10/10] Auditing...' }, async (progress) => {
+      progress.setSummary('Completed (10/10): PASS 10 · WARN 0 · BLOCK 0 · ERROR 0');
+      progress.setLines(Array.from({ length: 10 }, (_, i) => `  [PASS] skill-${i + 1}`));
+    });
+  } finally {
+    shortSess.exit();
+  }
+  const rawLast = shortTty.getFrames().at(-1);
+  const plainLast = stripAnsi(rawLast);
+  const frameLines = plainLast.split('\r\n');
+  assert.ok(frameLines.length <= 13, `expected <= 13 rows, got ${frameLines.length}`);
+  assert.ok(plainLast.includes('Completed (10/10): PASS 10'));
+  assert.ok(rawLast.includes('\x1b[2m  … +5 earlier\x1b[0m'), `expected dim overflow indicator, got:\n${plainLast}`);
+  assert.equal(plainLast.includes('skill-5'), false);
+  assert.ok(plainLast.includes('  [PASS] skill-6'));
+  assert.ok(plainLast.includes('  [PASS] skill-10'));
+});

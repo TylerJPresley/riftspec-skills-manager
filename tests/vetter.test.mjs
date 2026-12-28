@@ -10,9 +10,11 @@ import { stageSource } from '../src/intake.mjs';
 import * as vetterModule from '../src/vetter.mjs';
 import {
   CLI_ADAPTERS,
+  DEFAULT_MAX_CHUNK_BYTES,
   appendOverrideReason,
   auditInstalledStandalone,
   buildBlindBrief,
+  buildBlindBriefChunks,
   detectRunners,
   invokeHttpRunner,
   loadConfig,
@@ -901,6 +903,236 @@ test('vetter: async CLI runner keeps event loop unblocked (setInterval ticks) an
     const capturedCwd = fs.readFileSync(childCwdMarker, 'utf8').trim();
     assert.match(path.basename(capturedCwd), /^rsm-vet-cwd-/);
     assert.equal(fs.existsSync(capturedCwd), false, `leaked temp cwd: ${capturedCwd}`);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('vetter: parseVerdict accepts standalone Markdown-decorated verdicts while rejecting bullets, indentation, and trailing prose', () => {
+  // Accepted standalone forms
+  assert.equal(parseVerdict('**VERDICT: PASS**\n- Clean\n'), 'PASS');
+  assert.equal(parseVerdict('**VERDICT:** PASS\n'), 'PASS');
+  assert.equal(parseVerdict('VERDICT: **WARN**\n- Minor note\n'), 'WARN');
+  assert.equal(parseVerdict('**VERDICT:** **BLOCK**\n- Malicious\n'), 'BLOCK');
+  assert.equal(parseVerdict('## VERDICT: BLOCK\n- Malicious\n'), 'BLOCK');
+  assert.equal(parseVerdict('### **VERDICT: PASS**\n- Clean\n'), 'PASS');
+  assert.equal(parseVerdict('**VERDICT**: WARN\n'), 'WARN');
+
+  // Multiple decorated verdict lines still fail closed to strictest
+  assert.equal(parseVerdict('**VERDICT: PASS**\n## **VERDICT: WARN**\n'), 'WARN');
+  assert.equal(parseVerdict('VERDICT: **PASS**\n## VERDICT: BLOCK\n'), 'BLOCK');
+
+  // Rejected forms: bullets, indentation, inline prose, trailing words
+  for (const bad of [
+    '- VERDICT: PASS',
+    '* VERDICT: PASS',
+    '  **VERDICT: PASS**',
+    'VERDICT: PASS extra words',
+    'VERDICT: PASS because it looks fine',
+    'Here is my VERDICT: PASS',
+    '## verdict: PASS',
+  ]) {
+    assert.throws(
+      () => parseVerdict(bad),
+      (err) => err instanceof RsmError && err.code === 'INVALID_VERDICT' && err.exitCode === 1,
+      `expected INVALID_VERDICT for ${JSON.stringify(bad)}`
+    );
+  }
+});
+
+test('vetter: buildBlindBriefChunks handles single-chunk fast path, multi-file chunking, oversized single-file line slicing, chunk-scoped hotspots, and fresh nonces', () => {
+  assert.equal(DEFAULT_MAX_CHUNK_BYTES, 180_000);
+
+  const pkg = {
+    name: 'chunk-demo',
+    digest: 'a'.repeat(40),
+    source: 'https://example.test/chunk-demo.git',
+    subpath: '.',
+    description: 'Large skill for chunking test',
+    staticScan: {
+      highCount: 3,
+      warnCount: 1,
+      findings: [
+        { severity: 'HIGH', ruleId: 'HIGH_PIPED_SHELL_DOWNLOAD', file: 'a.md', line: 1, excerpt: 'curl | sh' },
+        { severity: 'WARN', ruleId: 'WARN_OUTBOUND_NETWORK', file: 'b.md', line: 2, excerpt: 'fetch()' },
+        { severity: 'HIGH', ruleId: 'HIGH_CREDENTIAL_PATH', file: 'big.txt', line: 6, excerpt: '~/.aws/' },
+        { severity: 'HIGH', ruleId: 'HIGH_ESCAPING_SYMLINK', file: 'escape.lnk', line: 1, excerpt: 'escapes root' },
+      ],
+    },
+  };
+
+  // 1. Single-chunk fast path
+  const smallFiles = [
+    { relPath: 'a.md', sha256: '1'.repeat(64), isBinary: false, byteLength: 10, content: 'hello a\n' },
+    { relPath: 'b.md', sha256: '2'.repeat(64), isBinary: false, byteLength: 10, content: 'hello b\n' },
+  ];
+  const fastChunks = buildBlindBriefChunks(pkg, smallFiles, { maxChunkBytes: 1000 });
+  assert.equal(fastChunks.length, 1);
+  assert.equal(fastChunks[0].chunkIndex, 1);
+  assert.equal(fastChunks[0].chunkTotal, 1);
+  assert.deepEqual(fastChunks[0].filePaths, ['a.md', 'b.md']);
+  assert.equal(fastChunks[0].brief.includes('- Chunk:'), false);
+
+  // 2. Multi-file chunking + oversized single-file line slicing
+  const bigLines = Array.from({ length: 10 }, (_, i) => `line-${i + 1}: ${'x'.repeat(25)}`).join('\n');
+  const multiFiles = [
+    { relPath: 'a.md', sha256: '1'.repeat(64), isBinary: false, byteLength: 60, content: 'a'.repeat(60) },
+    { relPath: 'b.md', sha256: '2'.repeat(64), isBinary: false, byteLength: 60, content: 'b'.repeat(60) },
+    { relPath: 'big.txt', sha256: '3'.repeat(64), isBinary: false, byteLength: Buffer.byteLength(bigLines, 'utf8'), content: bigLines },
+  ];
+  const chunks = buildBlindBriefChunks(pkg, multiFiles, { maxChunkBytes: 100 });
+  assert.ok(chunks.length >= 5, `expected >= 5 chunks, got ${chunks.length}`);
+
+  // Fresh unique 64-bit random hex nonce per chunk + exact Chunk: k/M metadata
+  const nonces = new Set(chunks.map((c) => c.nonce));
+  assert.equal(nonces.size, chunks.length);
+  for (let i = 0; i < chunks.length; i += 1) {
+    assert.match(chunks[i].nonce, /^[0-9a-f]{16}$/);
+    assert.equal(chunks[i].chunkIndex, i + 1);
+    assert.equal(chunks[i].chunkTotal, chunks.length);
+    assert.ok(chunks[i].brief.includes(`- Chunk: ${i + 1}/${chunks.length}`));
+    assert.ok(chunks[i].brief.includes('- Skill: chunk-demo'));
+  }
+
+  // Oversized file sliced cleanly on line boundaries with path="big.txt (lines <start>-<end>)"
+  const bigChunks = chunks.filter((c) => c.filePaths.some((p) => p.startsWith('big.txt (lines ')));
+  assert.ok(bigChunks.length >= 3, `expected big.txt sliced across >= 3 chunks, got ${bigChunks.length}`);
+  assert.ok(bigChunks.some((c) => c.brief.includes('path="big.txt (lines 1-')));
+
+  // Chunk-scoped static hotspots: a.md finding only in a.md chunk, b.md finding only in b.md chunk,
+  // big.txt line 6 finding only in the slice covering line 6, and excluded symlink finding preserved on chunk 1
+  const chunkA = chunks.find((c) => c.filePaths.includes('a.md'));
+  const chunkB = chunks.find((c) => c.filePaths.includes('b.md'));
+  assert.ok(chunkA.brief.includes('HIGH_PIPED_SHELL_DOWNLOAD'));
+  assert.equal(chunkA.brief.includes('WARN_OUTBOUND_NETWORK'), false);
+  assert.ok(chunks[0].brief.includes('HIGH_ESCAPING_SYMLINK'));
+  assert.ok(chunkB.brief.includes('WARN_OUTBOUND_NETWORK'));
+  assert.equal(chunkB.brief.includes('HIGH_PIPED_SHELL_DOWNLOAD'), false);
+  const bigWithLine6 = bigChunks.filter((c) => c.brief.includes('HIGH_CREDENTIAL_PATH'));
+  assert.equal(bigWithLine6.length, 1);
+});
+
+test('vetter: multi-chunk vetStandalone and auditInstalledStandalone aggregate verdicts fail-closed, emit onProgress, and retry once on transient empty stdout', async () => {
+  const base = makeTempDir();
+  try {
+    const home = path.join(base, 'home');
+    const fakeBin = path.join(base, 'bin');
+
+    // Fake CLI: inspects chunk content and returns WARN on part-warn.md, BLOCK on part-block.md, PASS otherwise
+    makeFakeExecutable(
+      fakeBin,
+      'pi',
+      [
+        'const fs = require("node:fs");',
+        'const inp = fs.readFileSync(0, "utf8");',
+        'if (inp.includes("part-block.md")) { process.stdout.write("**VERDICT: BLOCK**\\n- part-block.md:1 malicious\\n"); }',
+        'else if (inp.includes("part-warn.md")) { process.stdout.write("VERDICT: **WARN**\\n- part-warn.md:1 network\\n"); }',
+        'else { process.stdout.write("VERDICT: PASS\\n- Clean chunk\\n"); }',
+      ].join('\n')
+    );
+
+    // Flaky CLI: returns empty stdout + stderr on attempt 1, then VERDICT: PASS on attempt 2
+    const counterFile = path.join(base, 'flaky-count.txt');
+    makeFakeExecutable(
+      fakeBin,
+      'claude',
+      [
+        'const fs = require("node:fs");',
+        `const cf = ${JSON.stringify(counterFile)};`,
+        'const prev = fs.existsSync(cf) ? Number(fs.readFileSync(cf, "utf8")) : 0;',
+        'fs.writeFileSync(cf, String(prev + 1));',
+        'if (prev === 0) { process.stderr.write("transient upstream reset\\n"); process.exit(0); }',
+        'process.stdout.write("VERDICT: PASS\\n- Recovered on retry\\n");',
+      ].join('\n')
+    );
+
+    // Permanently empty CLI with diagnostic stderr
+    makeFakeExecutable(
+      fakeBin,
+      'qwen',
+      'process.stderr.write("backend 503 overloaded\\n"); process.exit(0);'
+    );
+
+    saveConfig(home, { mode: 'cli', cli: { harness: 'pi', model: null } });
+
+    // 1. Multi-chunk staged vetStandalone: PASS + WARN -> WARN, onProgress fires for every chunk, reportBody combines chunks
+    const pkgWarn = path.join(base, 'pkg-chunk-warn');
+    fs.mkdirSync(pkgWarn, { recursive: true });
+    fs.writeFileSync(path.join(pkgWarn, 'SKILL.md'), '---\nname: chunk-warn\ndescription: Multi chunk warn\n---\n' + 'a'.repeat(120) + '\n');
+    fs.writeFileSync(path.join(pkgWarn, 'part-warn.md'), 'b'.repeat(120) + '\n');
+    stageSource(home, { source: pkgWarn });
+
+    const progressEvents = [];
+    const resWarn = await vetStandalone(home, 'chunk-warn', {
+      pathEnv: fakeBin,
+      env: { PATH: fakeBin },
+      maxChunkBytes: 200,
+      onProgress: (ev) => progressEvents.push(ev),
+    });
+    assert.equal(resWarn.verdict, 'WARN');
+    assert.equal(resWarn.chunkCount, 2);
+    assert.deepEqual(
+      progressEvents.map((e) => [e.chunkIndex, e.chunkTotal]),
+      [
+        [1, 2],
+        [2, 2],
+      ]
+    );
+    assert.ok(resWarn.reportBody.startsWith('VERDICT: WARN'));
+    assert.match(resWarn.reportBody, /### Chunk 1\/2 \(/);
+    assert.match(resWarn.reportBody, /### Chunk 2\/2 \(/);
+
+    // 2. Multi-chunk installed audit: PASS + BLOCK -> BLOCK (fail-closed strictest wins)
+    const instDir = path.join(home, 'skills', 'chunk-block');
+    fs.mkdirSync(instDir, { recursive: true });
+    fs.writeFileSync(path.join(instDir, 'SKILL.md'), '---\nname: chunk-block\ndescription: Multi chunk block\n---\n' + 'a'.repeat(120) + '\n');
+    fs.writeFileSync(path.join(instDir, 'part-block.md'), 'c'.repeat(120) + '\n');
+    const resBlock = await auditInstalledStandalone(home, 'chunk-block', {
+      pathEnv: fakeBin,
+      env: { PATH: fakeBin },
+      maxChunkBytes: 200,
+    });
+    assert.equal(resBlock.verdict, 'BLOCK');
+    assert.equal(resBlock.chunkCount, 2);
+    assert.ok(resBlock.reportBody.startsWith('VERDICT: BLOCK'));
+
+    // 3. Single retry recovers from transient empty stdout on attempt 1
+    const instFlaky = path.join(home, 'skills', 'flaky-skill');
+    fs.mkdirSync(instFlaky, { recursive: true });
+    fs.writeFileSync(path.join(instFlaky, 'SKILL.md'), '---\nname: flaky-skill\ndescription: Retry test\n---\nClean\n');
+    const resRetry = await auditInstalledStandalone(home, 'flaky-skill', {
+      runner: 'cli:claude',
+      pathEnv: fakeBin,
+      env: { PATH: fakeBin },
+    });
+    assert.equal(resRetry.verdict, 'PASS');
+    assert.equal(resRetry.chunkCount, 1);
+    assert.equal(Number(fs.readFileSync(counterFile, 'utf8')), 2);
+
+    // 4. maxRetries: 0 disables retry and surfaces stderr snippet on empty stdout
+    fs.rmSync(counterFile, { force: true });
+    await assert.rejects(
+      () =>
+        auditInstalledStandalone(home, 'flaky-skill', {
+          runner: 'cli:claude',
+          pathEnv: fakeBin,
+          env: { PATH: fakeBin },
+          maxRetries: 0,
+        }),
+      (err) => err instanceof RsmError && err.code === 'INVALID_VERDICT' && /transient upstream reset/.test(err.message)
+    );
+    assert.equal(Number(fs.readFileSync(counterFile, 'utf8')), 1);
+
+    // 5. Permanently empty CLI fails after 1 retry with stderr diagnostic
+    await assert.rejects(
+      () =>
+        auditInstalledStandalone(home, 'flaky-skill', {
+          runner: 'cli:qwen',
+          pathEnv: fakeBin,
+          env: { PATH: fakeBin },
+        }),
+      (err) => err instanceof RsmError && err.code === 'INVALID_VERDICT' && /backend 503 overloaded/.test(err.message)
+    );
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }

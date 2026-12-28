@@ -1443,3 +1443,82 @@ test('cli: full-screen Audit Installed Skills renders aligned tag-only summary t
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('cli: full-screen blind-all shows full-height live progress (>12 skills), pinned summary, chunk progress, and inline error codes', async () => {
+  const base = makeTempDir();
+  try {
+    const home = path.join(base, 'home');
+    const fakeBin = path.join(base, 'bin');
+    makeFakeExecutable(
+      fakeBin,
+      'pi',
+      [
+        'const fs = require("node:fs");',
+        'const inp = fs.readFileSync(0, "utf8");',
+        'if (inp.includes("Skill: z-empty-err")) {',
+        '  process.stdout.write("no verdict marker at all\\n");',
+        '} else {',
+        '  process.stdout.write("VERDICT: PASS\\n- Clean\\n");',
+        '}',
+      ].join('\n')
+    );
+
+    const { saveConfig } = await import('../src/vetter.mjs');
+    saveConfig(home, { mode: 'cli', cli: { harness: 'pi', model: null } });
+
+    // Create 13 normal skills + 1 oversized multi-chunk skill (> 180KB) + 1 invalid-verdict skill + 1 top-level symlink = 16 targets
+    for (let i = 1; i <= 13; i += 1) {
+      const name = `s-${String(i).padStart(2, '0')}`;
+      const dir = path.join(home, 'skills', name);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'SKILL.md'), `---\nname: ${name}\ndescription: Demo ${name}\n---\nClean\n`);
+    }
+
+    const bigDir = path.join(home, 'skills', 's-14-big');
+    fs.mkdirSync(bigDir, { recursive: true });
+    fs.writeFileSync(path.join(bigDir, 'SKILL.md'), '---\nname: s-14-big\ndescription: Large skill\n---\nLarge\n');
+    fs.writeFileSync(path.join(bigDir, 'part1.txt'), `${'a'.repeat(100)}\n`.repeat(1000)); // ~101 KB
+    fs.writeFileSync(path.join(bigDir, 'part2.txt'), `${'b'.repeat(100)}\n`.repeat(1000)); // ~101 KB
+
+    const errDir = path.join(home, 'skills', 'z-empty-err');
+    fs.mkdirSync(errDir, { recursive: true });
+    fs.writeFileSync(path.join(errDir, 'SKILL.md'), '---\nname: z-empty-err\ndescription: Err\n---\nClean\n');
+
+    fs.symlinkSync(path.join(home, 'skills', 's-01'), path.join(home, 'skills', 'z-top-sym'));
+
+    // Tall terminal (34 rows) so all 16 completed lines fit simultaneously under pinned summary
+    const m = createRawTtyIo({ RSM_HOME: home, PATH: fakeBin }, { columns: 100, rows: 34 });
+    const p = runCli([], m.io);
+    let pos = await m.waitFor('Add Skills');
+    m.io.stdin.write('3'); // Manage Skills
+    pos = await m.waitFor('Audit installed skills', pos);
+    m.io.stdin.write('3'); // Audit installed skills
+    pos = await m.waitFor('Audit all installed skills', pos);
+    m.io.stdin.write('2'); // blind-all
+    pos = await m.waitFor('Summary: 16 skills · 0 BLOCK · 0 WARN · 14 PASS · 2 ERROR', pos, 8000);
+    m.io.stdin.write('q');
+    pos = await m.waitFor('Audit a single skill', pos);
+    m.io.stdin.write('q');
+    pos = await m.waitFor('Manage Skills', pos);
+    m.io.stdin.write('q');
+    pos = await m.waitFor('Add Skills', pos);
+    m.io.stdin.write('q');
+    assert.equal(await p, 0);
+
+    const out = m.getStdout();
+    // Chunk progress shown for multi-chunk skill
+    assert.match(out, /\[14\/16\] Auditing s-14-big \(chunk 1\/2\)\.\.\./);
+    assert.match(out, /\[14\/16\] Auditing s-14-big \(chunk 2\/2\)\.\.\./);
+    // Inline error codes on live progress lines
+    assert.match(out, /\[ERROR\] z-empty-err \(INVALID_VERDICT\)/);
+    assert.match(out, /\[ERROR\] z-top-sym \(SYMLINK_REJECTED\)/);
+    // Final spinner frame (just before Summary screen) contains BOTH s-01 AND z-top-sym (proving >12 lines shown!)
+    const frames = out.split('\x1b[2J\x1b[H');
+    const lastProgressFrame = frames.findLast((f) => f.includes('Completed (16/16):'));
+    assert.ok(lastProgressFrame, 'expected final 16/16 progress frame');
+    assert.ok(lastProgressFrame.includes('[PASS] s-01'), 'expected s-01 visible in 34-row progress frame without 12-line cap');
+    assert.ok(lastProgressFrame.includes('[ERROR] z-top-sym (SYMLINK_REJECTED)'));
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
