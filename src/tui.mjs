@@ -155,6 +155,47 @@ function styleBadge(badgeText, palette) {
   return palette.dim(clean);
 }
 
+function applyTone(text, tone, palette) {
+  if (!tone || typeof tone !== 'string') return text;
+  switch (tone) {
+    case 'red':
+      return palette.red(text);
+    case 'yellow':
+      return palette.yellow(text);
+    case 'green':
+      return palette.green(text);
+    case 'cyan':
+      return palette.cyan(text);
+    case 'dim':
+      return palette.dim(text);
+    case 'bold':
+      return palette.bold(text);
+    default:
+      return text;
+  }
+}
+
+function normalizeViewLines(lines, palette, useColor) {
+  if (lines === undefined || lines === null) return [];
+  const arr = Array.isArray(lines) ? lines : [lines];
+  const out = [];
+  for (const item of arr) {
+    if (item === undefined || item === null) continue;
+    if (typeof item === 'object' && !Array.isArray(item) && Object.prototype.hasOwnProperty.call(item, 'text')) {
+      const tone = typeof item.tone === 'string' ? item.tone : null;
+      for (const part of String(item.text ?? '').split(/\r?\n/)) {
+        const clean = sanitizeTerminalText(part);
+        out.push(useColor && tone ? applyTone(clean, tone, palette) : clean);
+      }
+      continue;
+    }
+    for (const part of String(item).split(/\r?\n/)) {
+      out.push(sanitizeTerminalText(part));
+    }
+  }
+  return out;
+}
+
 const NON_PRINTABLE_KEY_NAMES = new Set([
   'up',
   'down',
@@ -437,7 +478,9 @@ export function createTuiSession({
     reserveIndicator = false,
   }) {
     const { columns, rows } = getTerminalSize({ stdout, env });
-    const rule = palette.dim('─'.repeat(Math.min(columns, 76)));
+    const maxCols = Math.max(1, columns - 1);
+    const maxRows = rows >= 12 ? rows - 1 : rows;
+    const rule = palette.dim('─'.repeat(Math.min(maxCols, 76)));
     const cleanVersion = sanitizeTerminalText(String(version));
     const cleanCrumb = sanitizeTerminalText(String(breadcrumb || ''));
     const titleRaw = cleanCrumb
@@ -467,7 +510,7 @@ export function createTuiSession({
     const baseChromeLines = 5; // title, status, top rule, bottom rule, footer
     const indicatorLines = reserveIndicator ? 1 : 0;
     const minBody = 3;
-    const maxExtraHeader = Math.max(0, rows - baseChromeLines - indicatorLines - minBody);
+    const maxExtraHeader = Math.max(0, maxRows - baseChromeLines - indicatorLines - minBody);
     const extraHeader =
       extraHeaderRaw.length <= maxExtraHeader
         ? extraHeaderRaw
@@ -476,12 +519,12 @@ export function createTuiSession({
           : [...extraHeaderRaw.slice(0, maxExtraHeader - 1), palette.dim('…')];
 
     const fixedChromeLines = baseChromeLines + indicatorLines + extraHeader.length;
-    const bodyHeight = Math.max(1, rows - fixedChromeLines);
+    const bodyHeight = Math.max(1, maxRows - fixedChromeLines);
     const footerLine = palette.dim(sanitizeTerminalText(footerHint));
 
     return {
-      columns,
-      rows,
+      columns: maxCols,
+      rows: maxRows,
       bodyHeight,
       headerLines: [titleLine, statusLine, rule, ...extraHeader],
       bottomRule: rule,
@@ -630,11 +673,18 @@ export function createTuiSession({
         const pointer = isSel ? palette.cyan('❯ ') : '  ';
         const numPrefix = idx < 9 ? `${idx + 1}. ` : '   ';
         const rawLabel = sanitizeTerminalText(item.label);
-        const label = item.disabled
-          ? palette.dim(rawLabel)
-          : isSel
-            ? palette.bold(palette.cyan(rawLabel))
-            : rawLabel;
+        let label;
+        if (item.disabled) {
+          label = palette.dim(rawLabel);
+        } else if (isSel) {
+          label = item.tone
+            ? palette.bold(applyTone(rawLabel, item.tone, palette))
+            : palette.bold(palette.cyan(rawLabel));
+        } else if (item.tone) {
+          label = applyTone(rawLabel, item.tone, palette);
+        } else {
+          label = rawLabel;
+        }
         const badge = item.badge ? ` ${styleBadge(item.badge, palette)}` : '';
         const desc = item.description ? palette.dim(` — ${sanitizeTerminalText(item.description)}`) : '';
         return `${pointer}${numPrefix}${label}${badge}${desc}`;
@@ -1157,7 +1207,7 @@ export function createTuiSession({
   }
 
   async function view({ breadcrumb = '', subtitle = '', lines = [], footerHint } = {}) {
-    const flatLines = splitSanitizedLines(lines);
+    const flatLines = normalizeViewLines(lines, palette, colorOn);
 
     if (!fullScreen) {
       if (typeof subtitle === 'string' && subtitle.length > 0) {
@@ -1281,6 +1331,7 @@ export function createTuiSession({
 
   return {
     mode,
+    fullScreen,
     isFullScreen: fullScreen,
     palette,
     enter,

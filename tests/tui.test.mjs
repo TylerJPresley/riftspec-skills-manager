@@ -818,3 +818,88 @@ test('tui: withSpinner animates frames with elapsed seconds, live setMessage/set
     sess.exit();
   }
 });
+
+test('tui: writeFrame enforces columns-1 width margin and rows-1 bottom safety margin, and supports item tone and view styled lines', async () => {
+  // 1. 16-row x 50-col terminal: max 15 lines rendered (rows-1) and max 49 visible cols (columns-1)
+  const tty = makeRawTty(50, 16);
+  const sess = createTuiSession({
+    stdin: tty.stdin,
+    stdout: tty.stdout,
+    env: { TERM: 'xterm-256color' },
+    isTTY: true,
+    signalTarget: new EventEmitter(),
+  });
+  assert.equal(sess.fullScreen, true);
+  sess.enter();
+  try {
+    const pSel = sess.select({
+      breadcrumb: 'Audit Results',
+      items: Array.from({ length: 20 }, (_, i) => ({
+        id: `s-${i}`,
+        label: `[BLOCK]  skill-${i}-${'x'.repeat(60)}`,
+        tone: i === 0 ? 'red' : i === 1 ? 'yellow' : 'green',
+      })),
+    });
+    tty.stdin.write('\r');
+    assert.equal(await pSel, 's-0');
+
+    const pView = sess.view({
+      breadcrumb: 'Details',
+      lines: [
+        { text: 'BLOCK finding with \x1b[36minjected\x1b[0m ansi', tone: 'red' },
+        { text: 'WARN finding', tone: 'yellow' },
+        { text: 'Clean line', tone: 'green' },
+        ...Array.from({ length: 25 }, (_, i) => `Extra line ${i} ${'z'.repeat(60)}`),
+      ],
+    });
+    tty.stdin.write('\r');
+    assert.equal(await pView, true);
+
+    for (const frame of tty.getFrames()) {
+      const lines = frame.split('\r\n');
+      assert.ok(lines.length <= 15, `expected <= 15 lines (rows-1), got ${lines.length}`);
+      for (const line of lines) {
+        assert.ok(visibleLength(line) <= 49, `expected <= 49 cols (columns-1), got ${visibleLength(line)}: ${stripAnsi(line)}`);
+      }
+    }
+
+    const out = tty.getOutput();
+    // Colored mode applies red (\x1b[31m), yellow (\x1b[33m), green (\x1b[32m) and strips injected cyan (\x1b[36m) from text
+    assert.ok(out.includes('\x1b[31m'), 'expected red ANSI for red tone');
+    assert.ok(out.includes('\x1b[33m'), 'expected yellow ANSI for yellow tone');
+    assert.ok(out.includes('\x1b[32m'), 'expected green ANSI for green tone');
+    assert.equal(out.includes('\x1b[36minjected'), false, 'embedded escape inside text must be stripped');
+    assert.match(stripAnsi(out), /BLOCK finding with injected ansi/);
+  } finally {
+    sess.exit();
+  }
+
+  // 2. NO_COLOR=1 strips all SGR colors even when tone is provided
+  const ncTty = makeRawTty(60, 16);
+  const ncSess = createTuiSession({
+    stdin: ncTty.stdin,
+    stdout: ncTty.stdout,
+    env: { TERM: 'xterm-256color', NO_COLOR: '1' },
+    isTTY: true,
+    signalTarget: new EventEmitter(),
+  });
+  ncSess.enter();
+  try {
+    const p1 = ncSess.select({
+      breadcrumb: 'Audit',
+      items: [{ id: 'a', label: '[BLOCK]  bad-skill', tone: 'red' }],
+    });
+    ncTty.stdin.write('\r');
+    assert.equal(await p1, 'a');
+
+    const p2 = ncSess.view({
+      breadcrumb: 'Detail',
+      lines: [{ text: '[BLOCK] finding', tone: 'red' }],
+    });
+    ncTty.stdin.write('\r');
+    assert.equal(await p2, true);
+  } finally {
+    ncSess.exit();
+  }
+  assert.equal(/\x1b\[[0-9;]*m/.test(ncTty.getOutput()), false, 'NO_COLOR must omit all SGR codes');
+});

@@ -704,6 +704,176 @@ async function interactiveStageVetAndApprove(
   });
 }
 
+const AUDIT_SORT_RANK = Object.freeze({
+  BLOCK: 0,
+  ERROR: 1,
+  WARN: 2,
+  PASS: 3,
+});
+
+function verdictTone(verdict) {
+  if (verdict === 'BLOCK' || verdict === 'ERROR') return 'red';
+  if (verdict === 'WARN') return 'yellow';
+  if (verdict === 'PASS') return 'green';
+  return 'dim';
+}
+
+function verdictTag(verdict) {
+  if (verdict === 'BLOCK') return '[BLOCK]';
+  if (verdict === 'ERROR') return '[ERROR]';
+  if (verdict === 'WARN') return '[WARN] ';
+  if (verdict === 'PASS') return '[PASS] ';
+  return `[${sanitizeTerminalText(String(verdict || 'UNKNOWN'))}]`;
+}
+
+function buildSkillAuditDetailLines(item, extraWarnings = []) {
+  const lines = [];
+  for (const w of extraWarnings) {
+    lines.push({ text: w, tone: 'yellow' });
+  }
+  lines.push({ text: `Skill:   ${item.skill}`, tone: 'bold' });
+  lines.push({ text: `Verdict: ${item.verdict}`, tone: verdictTone(item.verdict) });
+  if (item.mode) {
+    lines.push(`Mode:    ${item.mode}`);
+  }
+  if (item.tracked !== undefined) {
+    const trackedLabel = item.tracked ? 'tracked' : 'unmanaged';
+    const verifySuffix = item.verifyStatus ? ` (${item.verifyStatus})` : '';
+    lines.push(`Status:  ${trackedLabel}${verifySuffix}`);
+  }
+  if (item.digest) {
+    lines.push(`Digest:  ${item.digest}`);
+  }
+  if (item.auditFile) {
+    lines.push(`Audit:   ${item.auditFile}`);
+  }
+  if (item.lockUpdateReason && item.mode !== 'static-only') {
+    lines.push(
+      `Lock:    ${item.lockUpdated ? 'updated' : `unchanged (${item.lockUpdateReason})`}`
+    );
+  }
+  lines.push('');
+
+  if (item.verdict === 'ERROR' || item.error) {
+    lines.push({
+      text: `Error [${item.error?.code ?? 'INTERNAL_ERROR'}]: ${item.error?.message ?? 'Unknown error'}`,
+      tone: 'red',
+    });
+    return lines;
+  }
+
+  const allFindings = Array.isArray(item.staticScan?.findings) ? item.staticScan.findings : [];
+  const blockFindings = allFindings.filter((f) => f.severity === 'BLOCK');
+  const warnFindings = allFindings.filter((f) => f.severity !== 'BLOCK');
+  const collisions = Array.isArray(item.triggerCollisions) ? item.triggerCollisions : [];
+
+  if (blockFindings.length === 0 && warnFindings.length === 0 && collisions.length === 0) {
+    lines.push({ text: 'No findings.', tone: 'green' });
+    return lines;
+  }
+
+  if (blockFindings.length > 0) {
+    lines.push({ text: `BLOCK Findings (${blockFindings.length})`, tone: 'red' });
+    for (const f of blockFindings) {
+      lines.push({
+        text: `  [BLOCK] ${f.ruleId} ${f.file}:${f.line} — ${f.excerpt}`,
+        tone: 'red',
+      });
+    }
+    lines.push('');
+  }
+
+  if (warnFindings.length > 0) {
+    lines.push({ text: `WARN Findings (${warnFindings.length})`, tone: 'yellow' });
+    for (const f of warnFindings) {
+      lines.push({
+        text: `  [WARN] ${f.ruleId} ${f.file}:${f.line} — ${f.excerpt}`,
+        tone: 'yellow',
+      });
+    }
+    lines.push('');
+  }
+
+  if (collisions.length > 0) {
+    lines.push({ text: `Trigger Collisions (${collisions.length})`, tone: 'dim' });
+    for (const c of collisions) {
+      lines.push({
+        text: `  - ${c.type} overlap with ${c.installedSkill} (jaccard=${c.jaccard}${c.overlapTokens.length ? `: ${c.overlapTokens.join(', ')}` : ''})`,
+        tone: 'dim',
+      });
+    }
+  }
+
+  return lines;
+}
+
+async function showAuditResultsInteractive(
+  tui,
+  results,
+  summary,
+  { breadcrumb, title, warnings = [] }
+) {
+  if (!tui.fullScreen) {
+    await tui.view({
+      breadcrumb,
+      subtitle: title,
+      lines: [...warnings, ...formatAuditResultsHuman(results, summary).split('\n')],
+    });
+    return;
+  }
+
+  const sorted = [...results].sort((a, b) => {
+    const ra = AUDIT_SORT_RANK[a.verdict] ?? 99;
+    const rb = AUDIT_SORT_RANK[b.verdict] ?? 99;
+    if (ra !== rb) return ra - rb;
+    return a.skill < b.skill ? -1 : a.skill > b.skill ? 1 : 0;
+  });
+
+  const skillWord = summary.total === 1 ? 'skill' : 'skills';
+  const summarySubtitle =
+    `Summary: ${summary.total} ${skillWord} · ${summary.block} BLOCK · ${summary.warn} WARN · ${summary.pass} PASS` +
+    (summary.errors > 0 ? ` · ${summary.errors} ERROR` : '');
+
+  const items = sorted.map((item) => {
+    const isErr = item.verdict === 'ERROR' || Boolean(item.error);
+    const collCount = Array.isArray(item.triggerCollisions) ? item.triggerCollisions.length : 0;
+    const badge = isErr
+      ? `ERROR: ${item.error?.code ?? 'INTERNAL_ERROR'}`
+      : `BLOCK=${item.staticBlockCount ?? 0}  WARN=${item.staticWarnCount ?? 0}  coll=${collCount}`;
+    return {
+      id: item.skill,
+      label: `${verdictTag(item.verdict)}  ${item.skill}`,
+      badge,
+      tone: verdictTone(item.verdict),
+    };
+  });
+
+  let selectedIndex = 0;
+  while (true) {
+    const pickedSkill = await tui.select({
+      breadcrumb,
+      subtitle: summarySubtitle,
+      details: warnings,
+      items,
+      initialIndex: selectedIndex,
+      allowBack: true,
+      backLabel: 'Back',
+      footerHint: '↑/↓ Move  ·  Enter Inspect Skill  ·  Esc/q Back',
+    });
+    if (pickedSkill === null) return;
+    const idx = sorted.findIndex((r) => r.skill === pickedSkill);
+    if (idx === -1) continue;
+    selectedIndex = idx;
+    const item = sorted[idx];
+    await tui.view({
+      breadcrumb: `${breadcrumb} › ${item.skill}`,
+      subtitle: `${title} — ${item.skill}`,
+      lines: buildSkillAuditDetailLines(item),
+      footerHint: '↑/↓/PgUp/PgDn Scroll  ·  Enter/Esc/q Back to Summary',
+    });
+  }
+}
+
 async function interactiveAuditMenu(home, tui, env) {
   while (true) {
     const choice = await tui.select({
@@ -781,10 +951,9 @@ async function interactiveAuditMenu(home, tui, env) {
         }
       );
       const summary = summarizeAuditResults(results);
-      await tui.view({
+      await showAuditResultsInteractive(tui, results, summary, {
         breadcrumb: 'Audit Installed Skills',
-        subtitle: 'Static Scan Results',
-        lines: formatAuditResultsHuman(results, summary).split('\n'),
+        title: 'Static Scan Results',
       });
       continue;
     }
@@ -822,15 +991,24 @@ async function interactiveAuditMenu(home, tui, env) {
           error: null,
         };
         const summary = summarizeAuditResults([item]);
-        const lines = [];
-        if (res.warning) lines.push(res.warning);
-        lines.push(...formatAuditResultsHuman([item], summary).split('\n'));
-        lines.push(`Lock metadata: ${meta.updated ? 'updated' : `unchanged (${meta.reason})`}`);
-        await tui.view({
-          breadcrumb: 'Audit Installed Skills',
-          subtitle: `Audit Result: ${selected}`,
-          lines,
-        });
+        if (tui.fullScreen) {
+          await tui.view({
+            breadcrumb: `Audit Installed Skills › ${selected}`,
+            subtitle: `Audit Result: ${selected}`,
+            lines: buildSkillAuditDetailLines(item, res.warning ? [res.warning] : []),
+            footerHint: '↑/↓/PgUp/PgDn Scroll  ·  Enter/Esc/q Back',
+          });
+        } else {
+          const lines = [];
+          if (res.warning) lines.push(res.warning);
+          lines.push(...formatAuditResultsHuman([item], summary).split('\n'));
+          lines.push(`Lock metadata: ${meta.updated ? 'updated' : `unchanged (${meta.reason})`}`);
+          await tui.view({
+            breadcrumb: 'Audit Installed Skills',
+            subtitle: `Audit Result: ${selected}`,
+            lines,
+          });
+        }
       } catch (err) {
         if (err instanceof TuiInterruptError) throw err;
         const code = err instanceof RsmError ? err.code : 'INTERNAL_ERROR';
@@ -917,14 +1095,14 @@ async function interactiveAuditMenu(home, tui, env) {
       if (abortError) {
         await tui.view({
           breadcrumb: 'Audit Installed Skills',
-          lines: [abortError],
+          lines: [{ text: abortError, tone: 'red' }],
         });
       } else {
         const summary = summarizeAuditResults(results);
-        await tui.view({
+        await showAuditResultsInteractive(tui, results, summary, {
           breadcrumb: 'Audit Installed Skills',
-          subtitle: 'Full Audit Results',
-          lines: [...warnings, ...formatAuditResultsHuman(results, summary).split('\n')],
+          title: 'Full Audit Results',
+          warnings,
         });
       }
     }
