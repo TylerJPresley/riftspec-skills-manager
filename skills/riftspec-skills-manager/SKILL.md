@@ -45,14 +45,14 @@ Follow these five steps in strict order:
 3. **Present a concise Owner summary:**
    Report in plain prose or a compact table:
    - Skill name, upstream source, subpath, and exact pinned digest (`<40-hex>` or `tree-<sha256>`)
-   - Deterministic static scan `BLOCK` / `WARN` findings with `file:line`
+   - Internal static risk-signal context (`HIGH` / `WARN`) with `file:line`
    - Frontmatter trigger collisions with existing installed skills
    - Diff summary against any currently installed copy
-   - Effective blind audit verdict (`PASS`, `WARN`, or `BLOCK`) and `.audits/<name>-<digest>.md` path
+   - Blind audit verdict (`PASS`, `WARN`, or `BLOCK`) and `.audits/<name>-<digest>.md` path
 
 4. **STOP and wait for explicit Owner approval:**
    - Do NOT activate the skill until the Owner explicitly approves installing `<name>` at `<digest>`.
-   - If the effective verdict is `BLOCK`, a deterministic static `BLOCK` cannot be downgraded by model output; obtain an explicit Owner override reason before proceeding.
+   - If the blind audit verdict is `BLOCK`, obtain an explicit Owner override reason before proceeding.
 
 5. **Apply only after explicit Owner approval:**
    ```bash
@@ -65,12 +65,8 @@ Follow these five steps in strict order:
 
 ## Auditing Already-Installed Skills (Read-Only)
 
-Use `rsm audit` to scan and blindly review already-installed skills under `~/.agents/skills/` strictly read-only—never copying into quarantine, never mutating active skill files, and never auto-adopting unmanaged skills:
+Use `rsm audit` to blindly review already-installed skills under `~/.agents/skills/` strictly read-only (using internal static `HIGH`/`WARN` signals as pre-flight context for the blind model)—never copying into quarantine, never mutating active skill files, and never auto-adopting unmanaged skills:
 
-- **Fast deterministic static scan (zero model/network calls, zero `.audits/` writes):**
-  ```bash
-  rsm audit --all --static-only --json
-  ```
 - **Standalone non-executing blind model audit (persists `.audits/<name>-<digest>.md`; updates `skills-lock.json` audit metadata only for already-tracked unmodified skills):**
   ```bash
   rsm audit <name> --json
@@ -89,7 +85,7 @@ Use `rsm audit` to scan and blindly review already-installed skills under `~/.ag
 
 ## Routine Lifecycle Commands
 
-- Audit installed skills (read-only): `rsm audit --all --static-only --json` / `rsm audit <name> --json`
+- Audit installed skills (read-only): `rsm audit --all --json` / `rsm audit <name> --json`
 - Check upstream updates (read-only): `rsm check [name] --json`
 - List tracked and unmanaged skills: `rsm list --json`
 - Verify per-file SHA-256 integrity: `rsm verify [name] --json`

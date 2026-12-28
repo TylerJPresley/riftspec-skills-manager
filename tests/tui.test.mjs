@@ -903,3 +903,118 @@ test('tui: writeFrame enforces columns-1 width margin and rows-1 bottom safety m
   }
   assert.equal(/\x1b\[[0-9;]*m/.test(ncTty.getOutput()), false, 'NO_COLOR must omit all SGR codes');
 });
+
+test('tui: select() omits 1.-9. prefixes and quick-pick on lists > 9 items, keeps them on <= 9 items, and renders tag-only color + normal label + dim stats', async () => {
+  // 1. Long list (12 items > 9): no 1.-9. prefixes, no 1-9 Quick pick footer, pressing '2' ignored, tag-only color, dim stats even on BLOCK=0
+  const tty = makeRawTty(90, 24);
+  const sess = createTuiSession({
+    stdin: tty.stdin,
+    stdout: tty.stdout,
+    env: { TERM: 'xterm-256color', NO_COLOR: '' },
+    isTTY: true,
+    signalTarget: new EventEmitter(),
+  });
+  sess.enter();
+  try {
+    const items12 = Array.from({ length: 12 }, (_, i) => ({
+      id: `skill-${i}`,
+      tag: i === 0 ? '[BLOCK]' : i === 1 ? '[WARN] ' : '[PASS] ',
+      tagTone: i === 0 ? 'red' : i === 1 ? 'yellow' : 'green',
+      label: `skill-${i}`.padEnd(10),
+      stats: i === 0 ? 'HIGH=1  WARN=0  coll=0' : i === 1 ? 'ERROR: SYMLINK_REJECTED' : 'BLOCK=0  WARN=0  coll=0',
+    }));
+    const pLong = sess.select({ breadcrumb: 'Audit Results', items: items12 });
+    tty.stdin.write('2'); // must be ignored when items.length > 9
+    tty.stdin.write('\r'); // selects row 0 (skill-0)
+    assert.equal(await pLong, 'skill-0');
+
+    const longOut = tty.getOutput();
+    const longPlain = stripAnsi(longOut);
+    assert.equal(/\b1\.\s+\[BLOCK\]/.test(longPlain), false, 'lists > 9 items must omit 1.-9. prefixes');
+    assert.equal(longPlain.includes('1-9 Quick pick'), false, 'lists > 9 items must omit 1-9 Quick pick from default footer');
+    // Tag gets semantic color
+    assert.ok(longOut.includes('\x1b[31m[BLOCK]\x1b[0m'));
+    assert.ok(longOut.includes('\x1b[33m[WARN] \x1b[0m'));
+    assert.ok(longOut.includes('\x1b[32m[PASS] \x1b[0m'));
+    // Skill label stays normal text (never red/yellow/green)
+    assert.equal(longOut.includes('\x1b[31mskill-0'), false);
+    assert.equal(longOut.includes('\x1b[33mskill-1'), false);
+    assert.equal(longOut.includes('\x1b[32mskill-2'), false);
+    // Stats render strictly dim, never red-tinted on BLOCK=0 or ERROR:
+    assert.ok(longOut.includes('\x1b[2mHIGH=1  WARN=0  coll=0\x1b[0m'));
+    assert.ok(longOut.includes('\x1b[2mBLOCK=0  WARN=0  coll=0\x1b[0m'));
+    assert.ok(longOut.includes('\x1b[2mERROR: SYMLINK_REJECTED\x1b[0m'));
+    assert.equal(longOut.includes('\x1b[31mBLOCK=0'), false);
+    assert.equal(longOut.includes('\x1b[31mERROR:'), false);
+
+    // 2. Short list (<= 9 items): keeps 1.-9. prefixes, 1-9 Quick pick footer, and quick-pick keys, and non-bracketed badge stays dim
+    const shortStart = tty.getOutput().length;
+    const pShort = sess.select({
+      breadcrumb: 'Short Menu',
+      items: [
+        { id: 'one', label: 'One', badge: 'BLOCK=0' },
+        { id: 'two', label: 'Two', badge: '[safest · no tools]' },
+      ],
+    });
+    tty.stdin.write('2');
+    assert.equal(await pShort, 'two');
+    const shortOut = tty.getOutput().slice(shortStart);
+    const shortPlain = stripAnsi(shortOut);
+    assert.match(shortPlain, /1\. One/);
+    assert.match(shortPlain, /2\. Two/);
+    assert.ok(shortPlain.includes('1-9 Quick pick'));
+    assert.ok(shortOut.includes('\x1b[2mBLOCK=0\x1b[0m'));
+    assert.ok(shortOut.includes('\x1b[32m[safest · no tools]\x1b[0m'));
+  } finally {
+    sess.exit();
+  }
+
+  // 3. NO_COLOR=1 strips all SGR codes while preserving structured tag/label/stats
+  const ncTty = makeRawTty(90, 24);
+  const ncSess = createTuiSession({
+    stdin: ncTty.stdin,
+    stdout: ncTty.stdout,
+    env: { TERM: 'xterm-256color', NO_COLOR: '1' },
+    isTTY: true,
+    signalTarget: new EventEmitter(),
+  });
+  ncSess.enter();
+  try {
+    const pNc = ncSess.select({
+      breadcrumb: 'Audit',
+      items: [
+        { id: 'alpha', tag: '[PASS] ', tagTone: 'green', label: 'alpha', stats: 'HIGH=0  WARN=0  coll=0' },
+      ],
+    });
+    ncTty.stdin.write('\r');
+    assert.equal(await pNc, 'alpha');
+  } finally {
+    ncSess.exit();
+  }
+  assert.equal(/\x1b\[[0-9;]*m/.test(ncTty.getOutput()), false);
+  assert.match(ncTty.getOutput(), /\[PASS\] \s+alpha\s+HIGH=0  WARN=0  coll=0/);
+
+  // 4. line-fallback renders structured tag, label, and stats with zero ANSI
+  const fb = makeFallbackTty('1\n');
+  const fbSess = createTuiSession({
+    stdin: fb.stdin,
+    stdout: fb.stdout,
+    env: { TERM: 'dumb' },
+    isTTY: true,
+    signalTarget: new EventEmitter(),
+  });
+  fbSess.enter();
+  try {
+    const picked = await fbSess.select({
+      breadcrumb: 'Audit',
+      items: [
+        { id: 'alpha', tag: '[WARN] ', tagTone: 'yellow', label: 'alpha', stats: 'HIGH=0  WARN=1  coll=0' },
+      ],
+    });
+    assert.equal(picked, 'alpha');
+  } finally {
+    fbSess.exit();
+  }
+  assert.equal(/\x1b/.test(fb.getOutput()), false);
+  assert.match(fb.getOutput(), /1\. \[WARN\] \s+alpha\s+HIGH=0  WARN=1  coll=0/);
+});

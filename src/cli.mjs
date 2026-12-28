@@ -14,7 +14,6 @@ import { checkUpdates, isRemoteGitUrl, stageSource } from './intake.mjs';
 import {
   CLI_ADAPTERS,
   auditInstalledStandalone,
-  auditInstalledStatic,
   detectRunners,
   getBestEffortWarning,
   loadConfig,
@@ -52,7 +51,6 @@ const BOOLEAN_FLAGS = Object.freeze({
   '-V': 'version',
   '--non-interactive': 'nonInteractive',
   '--no-vet': 'noVet',
-  '--static-only': 'staticOnly',
   '--print-brief': 'printBrief',
   '--allow-block': 'allowBlock',
   '--all': 'all',
@@ -154,7 +152,7 @@ function getUsageText() {
     '  rsm check [name]                     Read-only upstream update check',
     '  rsm stage <source>                   Stage into quarantine, scan, and diff',
     '  rsm vet <name>                       Run blind security vetting (or --print-brief / --record)',
-    '  rsm audit [name... | --all]          Read-only static scan (--static-only) or blind audit of installed skills',
+    '  rsm audit [name... | --all]          Read-only blind security audit of installed skills',
     '  rsm add <source>                     Stage + vet and print exact rsm apply command (never auto-applies)',
     '  rsm apply <name> --commit <digest>   Install audited skill into active skills directory',
     '  rsm list                             List tracked and unmanaged skills',
@@ -228,7 +226,7 @@ function formatStagedHuman(staged) {
     `Digest: ${staged.digest}`,
     `Source: ${sanitizeTerminalText(staged.source)} (${staged.sourceType}, subpath: ${sanitizeTerminalText(staged.subpath)})`,
     `Files:  ${staged.fileCount}`,
-    `Static: ${staged.staticScan.blockCount} BLOCK, ${staged.staticScan.warnCount} WARN`,
+    `Static context: HIGH=${staged.staticScan.highCount}, WARN=${staged.staticScan.warnCount}`,
   ];
   for (const f of staged.staticScan.findings) {
     lines.push(
@@ -317,7 +315,7 @@ function formatAuditResultsHuman(results, summary) {
     const collisionCount = Array.isArray(item.triggerCollisions) ? item.triggerCollisions.length : 0;
     const auditSuffix = item.auditFile ? ` audit=${item.auditFile}` : '';
     lines.push(
-      `${sanitizeTerminalText(item.skill)}: ${item.verdict} [${item.mode}, ${trackedLabel}, ${item.verifyStatus}] (BLOCK=${item.staticBlockCount}, WARN=${item.staticWarnCount}, collisions=${collisionCount})${auditSuffix}`
+      `${sanitizeTerminalText(item.skill)}: ${item.verdict} [${item.mode}, ${trackedLabel}, ${item.verifyStatus}] (HIGH=${item.staticHighCount ?? 0}, WARN=${item.staticWarnCount ?? 0}, collisions=${collisionCount})${auditSuffix}`
     );
     const findings = Array.isArray(item.staticScan?.findings) ? item.staticScan.findings : [];
     for (const f of findings) {
@@ -628,7 +626,7 @@ async function interactiveStageVetAndApprove(
     breadcrumb: `${flowLabel} › Vet`,
     subtitle: `Staged ${staged.name} (${staged.digest})`,
     details: [
-      `Static scan: BLOCK=${staged.staticScan.blockCount}, WARN=${staged.staticScan.warnCount}`,
+      `Static context: HIGH=${staged.staticScan.highCount}, WARN=${staged.staticScan.warnCount}`,
       `Trigger collisions: ${staged.triggerCollisions.length}`,
     ],
     message: 'Run blind model vetting now?',
@@ -670,7 +668,7 @@ async function interactiveStageVetAndApprove(
 
   let allowBlock = false;
   let reason = null;
-  const isBlocked = audit.verdict === 'BLOCK' || staged.staticScan.blockCount > 0;
+  const isBlocked = audit.verdict === 'BLOCK';
   if (isBlocked) {
     const overrideInput = await tui.input({
       breadcrumb: `${flowLabel} › BLOCK Override`,
@@ -736,6 +734,9 @@ function buildSkillAuditDetailLines(item, extraWarnings = []) {
   if (item.mode) {
     lines.push(`Mode:    ${item.mode}`);
   }
+  if (item.runner) {
+    lines.push(`Runner:  ${item.runner}`);
+  }
   if (item.tracked !== undefined) {
     const trackedLabel = item.tracked ? 'tracked' : 'unmanaged';
     const verifySuffix = item.verifyStatus ? ` (${item.verifyStatus})` : '';
@@ -747,10 +748,10 @@ function buildSkillAuditDetailLines(item, extraWarnings = []) {
   if (item.auditFile) {
     lines.push(`Audit:   ${item.auditFile}`);
   }
-  if (item.lockUpdateReason && item.mode !== 'static-only') {
-    lines.push(
-      `Lock:    ${item.lockUpdated ? 'updated' : `unchanged (${item.lockUpdateReason})`}`
-    );
+  if (item.lockUpdated === true) {
+    lines.push({ text: 'Lock:    updated', tone: 'green' });
+  } else if (item.lockUpdateReason) {
+    lines.push(`Lock:    unchanged (${item.lockUpdateReason})`);
   }
   lines.push('');
 
@@ -762,21 +763,45 @@ function buildSkillAuditDetailLines(item, extraWarnings = []) {
     return lines;
   }
 
+  let reportText =
+    typeof item.reportBody === 'string' && item.reportBody.trim().length > 0
+      ? item.reportBody.trim()
+      : '';
+  if (!reportText && typeof item.auditPath === 'string' && fs.existsSync(item.auditPath)) {
+    try {
+      const rawAudit = fs.readFileSync(item.auditPath, 'utf8');
+      const marker = '## Blind Review Report';
+      const idx = rawAudit.indexOf(marker);
+      if (idx !== -1) {
+        reportText = rawAudit.slice(idx + marker.length).trim();
+      }
+    } catch {
+      // Ignore unreadable audit report fallback
+    }
+  }
+  if (reportText) {
+    lines.push({ text: 'Blind Review Report', tone: 'bold' });
+    for (const rl of reportText.split(/\r?\n/)) {
+      lines.push(rl);
+    }
+    lines.push('');
+  }
+
   const allFindings = Array.isArray(item.staticScan?.findings) ? item.staticScan.findings : [];
-  const blockFindings = allFindings.filter((f) => f.severity === 'BLOCK');
-  const warnFindings = allFindings.filter((f) => f.severity !== 'BLOCK');
+  const highFindings = allFindings.filter((f) => f.severity === 'HIGH');
+  const warnFindings = allFindings.filter((f) => f.severity !== 'HIGH');
   const collisions = Array.isArray(item.triggerCollisions) ? item.triggerCollisions : [];
 
-  if (blockFindings.length === 0 && warnFindings.length === 0 && collisions.length === 0) {
-    lines.push({ text: 'No findings.', tone: 'green' });
+  if (highFindings.length === 0 && warnFindings.length === 0 && collisions.length === 0) {
+    lines.push({ text: 'No static risk signals or trigger collisions.', tone: 'green' });
     return lines;
   }
 
-  if (blockFindings.length > 0) {
-    lines.push({ text: `BLOCK Findings (${blockFindings.length})`, tone: 'red' });
-    for (const f of blockFindings) {
+  if (highFindings.length > 0) {
+    lines.push({ text: `Static Risk-Signal Context — HIGH (${highFindings.length})`, tone: 'red' });
+    for (const f of highFindings) {
       lines.push({
-        text: `  [BLOCK] ${f.ruleId} ${f.file}:${f.line} — ${f.excerpt}`,
+        text: `  [HIGH] ${f.ruleId} ${f.file}:${f.line} — ${f.excerpt}`,
         tone: 'red',
       });
     }
@@ -784,7 +809,7 @@ function buildSkillAuditDetailLines(item, extraWarnings = []) {
   }
 
   if (warnFindings.length > 0) {
-    lines.push({ text: `WARN Findings (${warnFindings.length})`, tone: 'yellow' });
+    lines.push({ text: `Static Risk-Signal Context — WARN (${warnFindings.length})`, tone: 'yellow' });
     for (const f of warnFindings) {
       lines.push({
         text: `  [WARN] ${f.ruleId} ${f.file}:${f.line} — ${f.excerpt}`,
@@ -834,17 +859,24 @@ async function showAuditResultsInteractive(
     `Summary: ${summary.total} ${skillWord} · ${summary.block} BLOCK · ${summary.warn} WARN · ${summary.pass} PASS` +
     (summary.errors > 0 ? ` · ${summary.errors} ERROR` : '');
 
+  const nonErr = sorted.filter((r) => !(r.verdict === 'ERROR' || Boolean(r.error)));
+  const maxNameLen = Math.max(0, ...sorted.map((item) => sanitizeTerminalText(item.skill).length));
+  const maxHighW = Math.max(1, ...nonErr.map((r) => String(r.staticHighCount ?? 0).length));
+  const maxWarnW = Math.max(1, ...nonErr.map((r) => String(r.staticWarnCount ?? 0).length));
+
   const items = sorted.map((item) => {
     const isErr = item.verdict === 'ERROR' || Boolean(item.error);
     const collCount = Array.isArray(item.triggerCollisions) ? item.triggerCollisions.length : 0;
-    const badge = isErr
+    const cleanSkill = sanitizeTerminalText(item.skill);
+    const stats = isErr
       ? `ERROR: ${item.error?.code ?? 'INTERNAL_ERROR'}`
-      : `BLOCK=${item.staticBlockCount ?? 0}  WARN=${item.staticWarnCount ?? 0}  coll=${collCount}`;
+      : `HIGH=${String(item.staticHighCount ?? 0).padEnd(maxHighW)}  WARN=${String(item.staticWarnCount ?? 0).padEnd(maxWarnW)}  coll=${collCount}`;
     return {
       id: item.skill,
-      label: `${verdictTag(item.verdict)}  ${item.skill}`,
-      badge,
-      tone: verdictTone(item.verdict),
+      tag: verdictTag(item.verdict),
+      tagTone: verdictTone(item.verdict),
+      label: cleanSkill.padEnd(maxNameLen),
+      stats,
     };
   });
 
@@ -880,9 +912,8 @@ async function interactiveAuditMenu(home, tui, env) {
       breadcrumb: 'Manage Skills › Audit Installed Skills',
       subtitle: 'Audit Installed Skills',
       items: [
-        { id: 'static-all', label: 'Fast static scan (all installed skills)' },
-        { id: 'blind-one', label: 'Full blind model audit (single skill)' },
-        { id: 'blind-all', label: 'Full blind model audit (all installed skills)' },
+        { id: 'blind-one', label: 'Audit a single skill' },
+        { id: 'blind-all', label: 'Audit all installed skills' },
       ],
       allowBack: true,
       backLabel: 'Back',
@@ -894,66 +925,6 @@ async function interactiveAuditMenu(home, tui, env) {
       await tui.view({
         breadcrumb: 'Audit Installed Skills',
         lines: ['No installed skills found to audit.'],
-      });
-      continue;
-    }
-
-    if (choice === 'static-all') {
-      const results = await tui.withSpinner(
-        {
-          breadcrumb: 'Audit Installed Skills',
-          message: `[1/${targets.length}] Scanning ${targets[0]}...`,
-        },
-        async (progress) => {
-          const out = [];
-          const recentLines = [];
-          for (let idx = 0; idx < targets.length; idx += 1) {
-            if (progress.signal.aborted) break;
-            const target = targets[idx];
-            if (idx > 0) {
-              progress.setMessage(`[${idx + 1}/${targets.length}] Scanning ${target}...`);
-            }
-            await new Promise((r) => setImmediate(r));
-            if (progress.signal.aborted) break;
-            try {
-              const res = auditInstalledStatic(home, target, {
-                installedSkillsProvider: getInstalledSkillsMetadata,
-              });
-              out.push({
-                ...res,
-                lockUpdated: false,
-                lockUpdateReason: 'static-only',
-                error: null,
-              });
-              recentLines.push(`  [${res.verdict}] ${sanitizeTerminalText(target)}`);
-            } catch (err) {
-              out.push({
-                skill: target,
-                verdict: 'ERROR',
-                mode: 'static-only',
-                staticOnly: true,
-                auditFile: null,
-                lockUpdated: false,
-                lockUpdateReason: null,
-                warning: null,
-                error: {
-                  code: err instanceof RsmError ? err.code : 'INTERNAL_ERROR',
-                  message: sanitizeTerminalText(err?.message || String(err)),
-                },
-              });
-              recentLines.push(`  [ERROR] ${sanitizeTerminalText(target)}`);
-            }
-            const s = summarizeAuditResults(out);
-            const summaryLine = `Completed (${out.length}/${targets.length}): PASS ${s.pass} · WARN ${s.warn} · BLOCK ${s.block} · ERROR ${s.errors}`;
-            progress.setLines([summaryLine, ...recentLines.slice(-12)]);
-          }
-          return out;
-        }
-      );
-      const summary = summarizeAuditResults(results);
-      await showAuditResultsInteractive(tui, results, summary, {
-        breadcrumb: 'Audit Installed Skills',
-        title: 'Static Scan Results',
       });
       continue;
     }
@@ -1074,7 +1045,6 @@ async function interactiveAuditMenu(home, tui, env) {
                 skill: target,
                 verdict: 'ERROR',
                 mode: 'standalone',
-                staticOnly: false,
                 auditFile: null,
                 lockUpdated: false,
                 lockUpdateReason: null,
@@ -1615,7 +1585,7 @@ export async function runCli(argv = [], io = {}) {
         const human = [
           `Skill:   ${auditRes.skill}`,
           `Digest:  ${auditRes.digest}`,
-          `Verdict: ${auditRes.verdict} (model: ${auditRes.modelVerdict}, static BLOCK: ${auditRes.staticBlockCount}, WARN: ${auditRes.staticWarnCount})`,
+          `Verdict: ${auditRes.verdict} (static context: HIGH=${auditRes.staticHighCount}, WARN=${auditRes.staticWarnCount})`,
           `Audit:   ${auditRes.auditFile}`,
         ].join('\n');
 
@@ -1642,7 +1612,7 @@ export async function runCli(argv = [], io = {}) {
         if (!flags.all && args.length === 0) {
           throw new RsmError(
             'INVALID_USAGE',
-            'Usage: rsm audit [name... | --all] [--static-only] [--runner <r>] [--print-brief] [--record <file>] [--json]',
+            'Usage: rsm audit [name... | --all] [--runner <r>] [--print-brief] [--record <file>] [--json]',
             2
           );
         }
@@ -1652,16 +1622,10 @@ export async function runCli(argv = [], io = {}) {
         if (flags.printBrief && hasRecord) {
           throw new RsmError('INVALID_USAGE', 'Cannot combine --print-brief and --record', 2);
         }
-        if (flags.printBrief && flags.staticOnly) {
-          throw new RsmError('INVALID_USAGE', 'Cannot combine --print-brief and --static-only', 2);
-        }
-        if (hasRecord && flags.staticOnly) {
-          throw new RsmError('INVALID_USAGE', 'Cannot combine --record and --static-only', 2);
-        }
-        if ((flags.staticOnly || flags.printBrief || hasRecord) && hasRunner) {
+        if ((flags.printBrief || hasRecord) && hasRunner) {
           throw new RsmError(
             'INVALID_USAGE',
-            'Cannot combine --runner with --static-only, --print-brief, or --record',
+            'Cannot combine --runner with --print-brief or --record',
             2
           );
         }
@@ -1711,13 +1675,11 @@ export async function runCli(argv = [], io = {}) {
           return 0;
         }
 
-        const mode = flags.staticOnly ? 'static-only' : hasRecord ? 'record' : 'standalone';
-        const staticOnly = mode === 'static-only';
+        const mode = hasRecord ? 'record' : 'standalone';
 
         if (targets.length === 0) {
           const emptyData = {
             mode,
-            staticOnly,
             summary: { total: 0, pass: 0, warn: 0, block: 0, errors: 0 },
             results: [],
           };
@@ -1730,17 +1692,7 @@ export async function runCli(argv = [], io = {}) {
 
         for (const target of targets) {
           try {
-            if (mode === 'static-only') {
-              const res = auditInstalledStatic(home, target, {
-                installedSkillsProvider: getInstalledSkillsMetadata,
-              });
-              results.push({
-                ...res,
-                lockUpdated: false,
-                lockUpdateReason: 'static-only',
-                error: null,
-              });
-            } else if (mode === 'record') {
+            if (mode === 'record') {
               const res = recordInstalledAudit(home, target, {
                 filePath: path.resolve(cwd, flags.record),
                 installedSkillsProvider: getInstalledSkillsMetadata,
@@ -1788,7 +1740,6 @@ export async function runCli(argv = [], io = {}) {
               skill: target,
               verdict: 'ERROR',
               mode,
-              staticOnly,
               auditFile: null,
               lockUpdated: false,
               lockUpdateReason: null,
@@ -1802,7 +1753,7 @@ export async function runCli(argv = [], io = {}) {
         }
 
         const summary = summarizeAuditResults(results);
-        const data = { mode, staticOnly, summary, results };
+        const data = { mode, summary, results };
         const human = formatAuditResultsHuman(results, summary);
 
         if (summary.block === 0 && summary.errors === 0) {
@@ -1884,9 +1835,7 @@ export async function runCli(argv = [], io = {}) {
           }
         }
 
-        const isBlocked =
-          (audit && audit.verdict === 'BLOCK') ||
-          (!audit && staged.staticScan.blockCount > 0);
+        const isBlocked = Boolean(audit && audit.verdict === 'BLOCK');
         const nextCommand = isBlocked
           ? `rsm apply ${staged.name} --commit ${staged.digest} --allow-block --reason "<reason>"`
           : `rsm apply ${staged.name} --commit ${staged.digest}`;

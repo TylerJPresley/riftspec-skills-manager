@@ -271,9 +271,10 @@ test('distribution: E2E smoke test invokes installed <binDir>/rsm shim (incl. ar
 
 test('distribution: bundled companion SKILL.md documents read-only installed-skill auditing (rsm audit)', () => {
   const raw = fs.readFileSync(BUNDLED_SKILL_MD, 'utf8');
-  assert.match(raw, /rsm audit --all --static-only/);
+  assert.match(raw, /rsm audit --all/);
   assert.match(raw, /rsm audit <name>/);
   assert.match(raw, /rsm audit <name> --print-brief/);
   assert.match(raw, /rsm audit <name> --record/);
   assert.match(raw, /auto-adopt/i);
+  assert.equal(raw.includes('--static-only'), false, 'companion SKILL.md must not document removed --static-only flag');
 });

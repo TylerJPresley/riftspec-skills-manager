@@ -147,11 +147,13 @@ function isEnterKey(str, key) {
 function styleBadge(badgeText, palette) {
   const clean = sanitizeTerminalText(badgeText);
   if (!clean) return '';
-  const lower = clean.toLowerCase();
-  if (lower.includes('safest') || lower.includes('pass')) return palette.green(clean);
-  if (lower.includes('safe')) return palette.cyan(clean);
-  if (lower.includes('block') || lower.includes('error')) return palette.red(clean);
-  if (lower.includes('warn')) return palette.yellow(clean);
+  if (/^\[[^\]]+\]$/.test(clean)) {
+    const lower = clean.toLowerCase();
+    if (lower.includes('safest') || lower === '[pass]') return palette.green(clean);
+    if (lower.includes('safe')) return palette.cyan(clean);
+    if (lower === '[block]' || lower === '[error]') return palette.red(clean);
+    if (lower.includes('warn')) return palette.yellow(clean);
+  }
   return palette.dim(clean);
 }
 
@@ -569,10 +571,15 @@ export function createTuiSession({
         stdout.write(`${l}\n`);
       }
       items.forEach((item, idx) => {
+        const cleanTag = item.tag ? sanitizeTerminalText(item.tag) : '';
+        const cleanLabel = sanitizeTerminalText(item.label);
+        const cleanStats = item.stats ? sanitizeTerminalText(item.stats) : '';
         const badge = item.badge ? ` ${sanitizeTerminalText(item.badge)}` : '';
         const desc = item.description ? ` — ${sanitizeTerminalText(item.description)}` : '';
         const dis = item.disabled ? ' (disabled)' : '';
-        stdout.write(`  ${idx + 1}. ${sanitizeTerminalText(item.label)}${badge}${desc}${dis}\n`);
+        stdout.write(
+          `  ${idx + 1}. ${cleanTag ? `${cleanTag}  ` : ''}${cleanLabel}${cleanStats ? `  ${cleanStats}` : ''}${badge}${desc}${dis}\n`
+        );
       });
       if (allowBack) {
         stdout.write(`  0. ${sanitizeTerminalText(backLabel)}\n`);
@@ -631,12 +638,14 @@ export function createTuiSession({
     let selected = findNextEnabled(Math.max(0, Math.min(items.length - 1, initialIndex)), 1);
     let scrollOffset = 0;
     let lastBodyHeight = 3;
+    const showQuickNumbers = items.length <= 9;
 
+    const quickPickSegment = showQuickNumbers ? '1-9 Quick pick  ·  ' : '';
     const hint =
       footerHint ??
       (allowBack
-        ? `↑/↓ Move  ·  1-9 Quick pick  ·  Enter Select  ·  Esc/q ${sanitizeTerminalText(backLabel)}  ·  Ctrl+C Exit`
-        : '↑/↓ Move  ·  1-9 Quick pick  ·  Enter Select  ·  Ctrl+C Exit');
+        ? `↑/↓ Move  ·  ${quickPickSegment}Enter Select  ·  Esc/q ${sanitizeTerminalText(backLabel)}  ·  Ctrl+C Exit`
+        : `↑/↓ Move  ·  ${quickPickSegment}Enter Select  ·  Ctrl+C Exit`);
 
     const render = () => {
       const probe = buildChrome({
@@ -671,11 +680,17 @@ export function createTuiSession({
         const idx = scrollOffset + relIdx;
         const isSel = idx === selected;
         const pointer = isSel ? palette.cyan('❯ ') : '  ';
-        const numPrefix = idx < 9 ? `${idx + 1}. ` : '   ';
+        const numPrefix = showQuickNumbers ? `${idx + 1}. ` : '';
+        const rawTag = item.tag ? sanitizeTerminalText(item.tag) : '';
+        const tagPart = rawTag
+          ? `${item.disabled ? palette.dim(rawTag) : item.tagTone ? applyTone(rawTag, item.tagTone, palette) : rawTag}  `
+          : '';
         const rawLabel = sanitizeTerminalText(item.label);
         let label;
         if (item.disabled) {
           label = palette.dim(rawLabel);
+        } else if (rawTag) {
+          label = isSel ? palette.bold(rawLabel) : rawLabel;
         } else if (isSel) {
           label = item.tone
             ? palette.bold(applyTone(rawLabel, item.tone, palette))
@@ -685,9 +700,10 @@ export function createTuiSession({
         } else {
           label = rawLabel;
         }
+        const statsPart = item.stats ? `  ${palette.dim(sanitizeTerminalText(item.stats))}` : '';
         const badge = item.badge ? ` ${styleBadge(item.badge, palette)}` : '';
         const desc = item.description ? palette.dim(` — ${sanitizeTerminalText(item.description)}`) : '';
-        return `${pointer}${numPrefix}${label}${badge}${desc}`;
+        return `${pointer}${numPrefix}${tagPart}${label}${statsPart}${badge}${desc}`;
       });
 
       const indicatorLine = needsScroll
@@ -756,6 +772,7 @@ export function createTuiSession({
           return;
         }
         if (
+          showQuickNumbers &&
           !key?.ctrl &&
           !key?.meta &&
           typeof str === 'string' &&
