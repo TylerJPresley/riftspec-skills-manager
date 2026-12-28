@@ -1584,3 +1584,83 @@ test('cli: interactive TUI audit passes timeoutMs=0 (never arbitrarily kills slo
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('cli: full-screen Audit Installed Skills shows Retry N errored skill(s), retries ONLY errored skills, merges updated verdicts, and updates skills-lock.json', async () => {
+  const base = makeTempDir('rsm-tui-retry-');
+  try {
+    const home = path.join(base, 'home');
+    const fakeBin = path.join(base, 'bin');
+    const callLog = path.join(base, 'calls.log');
+
+    // Fake pi: records every audited skill; 'flaky-tracked' fails on attempt 1 with malformed output, passes on retry!
+    makeFakeExecutable(
+      fakeBin,
+      'pi',
+      [
+        'const fs = require("node:fs");',
+        'const inp = fs.readFileSync(0, "utf8");',
+        'const m = /- Skill: (\\S+)/.exec(inp);',
+        'const skill = m ? m[1] : "unknown";',
+        `const logPath = ${JSON.stringify(callLog)};`,
+        'const prev = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8").trim().split("\\n").filter(Boolean) : [];',
+        'const seenCount = prev.filter((s) => s === skill).length;',
+        'fs.appendFileSync(logPath, skill + "\\n");',
+        'if (skill === "flaky-tracked" && seenCount === 0) {',
+        '  process.stdout.write("broken output without verdict\\n");',
+        '} else {',
+        '  process.stdout.write("VERDICT: PASS\\n- Clean after review\\n");',
+        '}',
+      ].join('\n')
+    );
+
+    const { saveConfig } = await import('../src/vetter.mjs');
+    saveConfig(home, { mode: 'cli', cli: { harness: 'pi', model: null } });
+
+    // Install flaky-tracked as a tracked verified skill (initial verdict WARN -> should upgrade to PASS on retry!)
+    const envHeadless = { RSM_HOME: home, PATH: fakeBin, CI: '1' };
+    const pkgFlaky = makeSkillPackage(base, 'pkg-flaky', { name: 'flaky-tracked', body: 'Clean body\n' });
+    const mStg = createMockIo({ isTTY: false, env: envHeadless });
+    assert.equal(await runCli(['stage', pkgFlaky, '--json'], mStg.io), 0);
+    const digFlaky = JSON.parse(mStg.getStdout()).data.digest;
+    const draftWarn = path.join(base, 'warn.md');
+    fs.writeFileSync(draftWarn, 'VERDICT: WARN\n- init\n');
+    assert.equal(await runCli(['vet', 'flaky-tracked', '--record', draftWarn, '--json'], createMockIo({ isTTY: false, env: envHeadless }).io), 0);
+    assert.equal(await runCli(['apply', 'flaky-tracked', '--commit', digFlaky, '--json'], createMockIo({ isTTY: false, env: envHeadless }).io), 0);
+
+    // Add steady-ok unmanaged skill (passes on initial run; must NOT be re-audited on retry!)
+    const steadyDir = path.join(home, 'skills', 'steady-ok');
+    fs.mkdirSync(steadyDir, { recursive: true });
+    fs.writeFileSync(path.join(steadyDir, 'SKILL.md'), '---\nname: steady-ok\ndescription: Steady\n---\nClean\n');
+
+    const m = createRawTtyIo({ RSM_HOME: home, PATH: fakeBin }, { columns: 90, rows: 24 });
+    const p = runCli([], m.io);
+    let pos = await m.waitFor('Add Skills');
+    m.io.stdin.write('3'); // Manage Skills
+    pos = await m.waitFor('Audit installed skills', pos);
+    m.io.stdin.write('3'); // Audit installed skills
+    pos = await m.waitFor('Audit all installed skills', pos);
+    m.io.stdin.write('2'); // blind-all -> flaky-tracked errors, steady-ok passes
+    pos = await m.waitFor('↻ Retry 1 errored skill', pos, 5000);
+    assert.ok(m.getStdout().slice(pos - 600, pos + 600).includes('Summary: 2 skills · 0 BLOCK · 0 WARN · 1 PASS · 1 ERROR'));
+
+    // Select top row ('↻ Retry 1 errored skill') -> retries ONLY flaky-tracked -> refreshed summary has 2 PASS, 0 ERROR!
+    m.io.stdin.write('\r');
+    pos = await m.waitFor('Summary: 2 skills · 0 BLOCK · 0 WARN · 2 PASS', pos, 5000);
+    m.io.stdin.write('q');
+    pos = await m.waitFor('Audit a single skill', pos);
+    m.io.stdin.write('q');
+    pos = await m.waitFor('Manage Skills', pos);
+    m.io.stdin.write('q');
+    pos = await m.waitFor('Add Skills', pos);
+    m.io.stdin.write('q');
+    assert.equal(await p, 0);
+
+    // Verify steady-ok was audited ONCE, flaky-tracked TWICE (initial + retry), and lockfile updated to PASS!
+    const calls = fs.readFileSync(callLog, 'utf8').trim().split('\n');
+    assert.equal(calls.filter((s) => s === 'steady-ok').length, 1, 'non-errored skill must NOT be re-run on retry');
+    assert.equal(calls.filter((s) => s === 'flaky-tracked').length, 2, 'errored skill should be retried once');
+    assert.equal(readLock(home).skills['flaky-tracked'].auditVerdict, 'PASS');
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

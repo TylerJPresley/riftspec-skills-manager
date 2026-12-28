@@ -845,11 +845,97 @@ function buildSkillAuditDetailLines(item, extraWarnings = []) {
   return lines;
 }
 
+async function runInteractiveBatchAudit(home, tui, env, targetNames, { breadcrumb }) {
+  const results = [];
+  const warnings = [];
+  let emittedWarning = false;
+  let abortError = null;
+  await tui.withSpinner(
+    {
+      breadcrumb,
+      message: `[1/${targetNames.length}] Auditing ${targetNames[0]}...`,
+    },
+    async (progress) => {
+      const recentLines = [];
+      for (let idx = 0; idx < targetNames.length; idx += 1) {
+        if (progress.signal.aborted) break;
+        const target = targetNames[idx];
+        if (idx > 0) {
+          progress.setMessage(`[${idx + 1}/${targetNames.length}] Auditing ${target}...`);
+        }
+        try {
+          const res = await auditInstalledStandalone(home, target, {
+            timeoutMs: 0,
+            env,
+            pathEnv: env.PATH,
+            installedSkillsProvider: getInstalledSkillsMetadata,
+            signal: progress.signal,
+            onProgress: ({ chunkIndex, chunkTotal }) => {
+              if (chunkTotal > 1) {
+                progress.setMessage(
+                  `[${idx + 1}/${targetNames.length}] Auditing ${target} (chunk ${chunkIndex}/${chunkTotal})...`
+                );
+              }
+            },
+          });
+          if (res.warning && !emittedWarning) {
+            warnings.push(res.warning);
+            emittedWarning = true;
+          }
+          const meta = recordAuditMetadata(home, target, {
+            auditFile: res.auditFile,
+            auditVerdict: res.verdict,
+            expectedDigest: res.digest,
+          });
+          results.push({
+            ...res,
+            lockUpdated: meta.updated,
+            lockUpdateReason: meta.reason,
+            error: null,
+          });
+          recentLines.push(`  [${res.verdict}] ${sanitizeTerminalText(target)}`);
+        } catch (err) {
+          if (progress.signal.aborted || err instanceof TuiInterruptError) {
+            if (err instanceof TuiInterruptError) throw err;
+            break;
+          }
+          if (err instanceof RsmError && ABORT_AUDIT_CODES.has(err.code)) {
+            abortError = `Error [${err.code}]: ${sanitizeTerminalText(err.message)}`;
+            break;
+          }
+          const errCode = err instanceof RsmError ? err.code : 'INTERNAL_ERROR';
+          const errMessage = sanitizeTerminalText(err?.message || String(err));
+          const errHint = /timed out/i.test(errMessage) ? 'timeout' : errCode;
+          results.push({
+            skill: target,
+            verdict: 'ERROR',
+            mode: 'standalone',
+            auditFile: null,
+            lockUpdated: false,
+            lockUpdateReason: null,
+            warning: null,
+            error: {
+              code: errCode,
+              message: errMessage,
+            },
+          });
+          recentLines.push(`  [ERROR] ${sanitizeTerminalText(target)} (${errHint})`);
+        }
+        const s = summarizeAuditResults(results);
+        const summaryLine = `Completed (${results.length}/${targetNames.length}): PASS ${s.pass} · WARN ${s.warn} · BLOCK ${s.block} · ERROR ${s.errors}`;
+        progress.setSummary(summaryLine);
+        progress.setLines(recentLines);
+      }
+    }
+  );
+  return { results, warnings, abortError };
+}
+
 async function showAuditResultsInteractive(
   tui,
   results,
   summary,
-  { breadcrumb, title, warnings = [] }
+  { breadcrumb, title, warnings = [], onRetryErrors = null }
 ) {
   if (!tui.fullScreen) {
     await tui.view({
@@ -860,45 +946,63 @@ async function showAuditResultsInteractive(
     return;
   }
 
-  const sorted = [...results].sort((a, b) => {
-    const ra = AUDIT_SORT_RANK[a.verdict] ?? 99;
-    const rb = AUDIT_SORT_RANK[b.verdict] ?? 99;
-    if (ra !== rb) return ra - rb;
-    return a.skill < b.skill ? -1 : a.skill > b.skill ? 1 : 0;
-  });
-
-  const skillWord = summary.total === 1 ? 'skill' : 'skills';
-  const summarySubtitle =
-    `Summary: ${summary.total} ${skillWord} · ${summary.block} BLOCK · ${summary.warn} WARN · ${summary.pass} PASS` +
-    (summary.errors > 0 ? ` · ${summary.errors} ERROR` : '');
-
-  const nonErr = sorted.filter((r) => !(r.verdict === 'ERROR' || Boolean(r.error)));
-  const maxNameLen = Math.max(0, ...sorted.map((item) => sanitizeTerminalText(item.skill).length));
-  const maxHighW = Math.max(1, ...nonErr.map((r) => String(r.staticHighCount ?? 0).length));
-  const maxWarnW = Math.max(1, ...nonErr.map((r) => String(r.staticWarnCount ?? 0).length));
-
-  const items = sorted.map((item) => {
-    const isErr = item.verdict === 'ERROR' || Boolean(item.error);
-    const collCount = Array.isArray(item.triggerCollisions) ? item.triggerCollisions.length : 0;
-    const cleanSkill = sanitizeTerminalText(item.skill);
-    const stats = isErr
-      ? `ERROR: ${item.error?.code ?? 'INTERNAL_ERROR'}`
-      : `HIGH=${String(item.staticHighCount ?? 0).padEnd(maxHighW)}  WARN=${String(item.staticWarnCount ?? 0).padEnd(maxWarnW)}  coll=${collCount}`;
-    return {
-      id: item.skill,
-      tag: verdictTag(item.verdict),
-      tagTone: verdictTone(item.verdict),
-      label: cleanSkill.padEnd(maxNameLen),
-      stats,
-    };
-  });
-
+  let currentResults = [...results];
+  const currentWarnings = [...warnings];
   let selectedIndex = 0;
+
   while (true) {
+    const curSummary = summarizeAuditResults(currentResults);
+    const sorted = [...currentResults].sort((a, b) => {
+      const ra = AUDIT_SORT_RANK[a.verdict] ?? 99;
+      const rb = AUDIT_SORT_RANK[b.verdict] ?? 99;
+      if (ra !== rb) return ra - rb;
+      return a.skill < b.skill ? -1 : a.skill > b.skill ? 1 : 0;
+    });
+
+    const skillWord = curSummary.total === 1 ? 'skill' : 'skills';
+    const summarySubtitle =
+      `Summary: ${curSummary.total} ${skillWord} · ${curSummary.block} BLOCK · ${curSummary.warn} WARN · ${curSummary.pass} PASS` +
+      (curSummary.errors > 0 ? ` · ${curSummary.errors} ERROR` : '');
+
+    const nonErr = sorted.filter((r) => !(r.verdict === 'ERROR' || Boolean(r.error)));
+    const maxNameLen = Math.max(0, ...sorted.map((item) => sanitizeTerminalText(item.skill).length));
+    const maxHighW = Math.max(1, ...nonErr.map((r) => String(r.staticHighCount ?? 0).length));
+    const maxWarnW = Math.max(1, ...nonErr.map((r) => String(r.staticWarnCount ?? 0).length));
+
+    const skillItems = sorted.map((item) => {
+      const isErr = item.verdict === 'ERROR' || Boolean(item.error);
+      const collCount = Array.isArray(item.triggerCollisions) ? item.triggerCollisions.length : 0;
+      const cleanSkill = sanitizeTerminalText(item.skill);
+      const stats = isErr
+        ? `ERROR: ${item.error?.code ?? 'INTERNAL_ERROR'}`
+        : `HIGH=${String(item.staticHighCount ?? 0).padEnd(maxHighW)}  WARN=${String(item.staticWarnCount ?? 0).padEnd(maxWarnW)}  coll=${collCount}`;
+      return {
+        id: item.skill,
+        tag: verdictTag(item.verdict),
+        tagTone: verdictTone(item.verdict),
+        label: cleanSkill.padEnd(maxNameLen),
+        stats,
+      };
+    });
+
+    const hasRetryRow = curSummary.errors > 0 && typeof onRetryErrors === 'function';
+    const items = hasRetryRow
+      ? [
+          {
+            id: '__retry_errors__',
+            label: `↻ Retry ${curSummary.errors} errored skill${curSummary.errors === 1 ? '' : 's'}`,
+            tone: 'cyan',
+          },
+          ...skillItems,
+        ]
+      : skillItems;
+
+    selectedIndex = Math.max(0, Math.min(items.length - 1, selectedIndex));
+
     const pickedSkill = await tui.select({
       breadcrumb,
       subtitle: summarySubtitle,
-      details: warnings,
+      details: currentWarnings,
       items,
       initialIndex: selectedIndex,
       allowBack: true,
@@ -906,10 +1010,32 @@ async function showAuditResultsInteractive(
       footerHint: '↑/↓ Move  ·  Enter Inspect Skill  ·  Esc/q Back',
     });
     if (pickedSkill === null) return;
-    const idx = sorted.findIndex((r) => r.skill === pickedSkill);
-    if (idx === -1) continue;
-    selectedIndex = idx;
-    const item = sorted[idx];
+
+    if (pickedSkill === '__retry_errors__' && hasRetryRow) {
+      const erroredNames = sorted
+        .filter((r) => r.verdict === 'ERROR' || Boolean(r.error))
+        .map((r) => r.skill);
+      const retryOutcome = await onRetryErrors(erroredNames);
+      if (retryOutcome?.abortError) {
+        await tui.view({
+          breadcrumb,
+          lines: [{ text: retryOutcome.abortError, tone: 'red' }],
+        });
+      } else if (Array.isArray(retryOutcome?.results)) {
+        const refreshedByName = new Map(retryOutcome.results.map((r) => [r.skill, r]));
+        currentResults = currentResults.map((orig) => refreshedByName.get(orig.skill) ?? orig);
+        for (const w of retryOutcome.warnings ?? []) {
+          if (!currentWarnings.includes(w)) currentWarnings.push(w);
+        }
+        selectedIndex = 0;
+      }
+      continue;
+    }
+
+    const itemIdx = items.findIndex((it) => it.id === pickedSkill);
+    if (itemIdx !== -1) selectedIndex = itemIdx;
+    const item = sorted.find((r) => r.skill === pickedSkill);
+    if (!item) continue;
     await tui.view({
       breadcrumb: `${breadcrumb} › ${item.skill}`,
       subtitle: `${title} — ${item.skill}`,
@@ -1011,87 +1137,12 @@ async function interactiveAuditMenu(home, tui, env) {
     }
 
     if (choice === 'blind-all') {
-      const results = [];
-      const warnings = [];
-      let emittedWarning = false;
-      let abortError = null;
-      await tui.withSpinner(
-        {
-          breadcrumb: 'Audit Installed Skills',
-          message: `[1/${targets.length}] Auditing ${targets[0]}...`,
-        },
-        async (progress) => {
-          const recentLines = [];
-          for (let idx = 0; idx < targets.length; idx += 1) {
-            if (progress.signal.aborted) break;
-            const target = targets[idx];
-            if (idx > 0) {
-              progress.setMessage(`[${idx + 1}/${targets.length}] Auditing ${target}...`);
-            }
-            try {
-              const res = await auditInstalledStandalone(home, target, {
-                timeoutMs: 0,
-                env,
-                pathEnv: env.PATH,
-                installedSkillsProvider: getInstalledSkillsMetadata,
-                signal: progress.signal,
-                onProgress: ({ chunkIndex, chunkTotal }) => {
-                  if (chunkTotal > 1) {
-                    progress.setMessage(
-                      `[${idx + 1}/${targets.length}] Auditing ${target} (chunk ${chunkIndex}/${chunkTotal})...`
-                    );
-                  }
-                },
-              });
-              if (res.warning && !emittedWarning) {
-                warnings.push(res.warning);
-                emittedWarning = true;
-              }
-              const meta = recordAuditMetadata(home, target, {
-                auditFile: res.auditFile,
-                auditVerdict: res.verdict,
-                expectedDigest: res.digest,
-              });
-              results.push({
-                ...res,
-                lockUpdated: meta.updated,
-                lockUpdateReason: meta.reason,
-                error: null,
-              });
-              recentLines.push(`  [${res.verdict}] ${sanitizeTerminalText(target)}`);
-            } catch (err) {
-              if (progress.signal.aborted || err instanceof TuiInterruptError) {
-                if (err instanceof TuiInterruptError) throw err;
-                break;
-              }
-              if (err instanceof RsmError && ABORT_AUDIT_CODES.has(err.code)) {
-                abortError = `Error [${err.code}]: ${sanitizeTerminalText(err.message)}`;
-                break;
-              }
-              const errCode = err instanceof RsmError ? err.code : 'INTERNAL_ERROR';
-              const errMessage = sanitizeTerminalText(err?.message || String(err));
-              const errHint = /timed out/i.test(errMessage) ? 'timeout' : errCode;
-              results.push({
-                skill: target,
-                verdict: 'ERROR',
-                mode: 'standalone',
-                auditFile: null,
-                lockUpdated: false,
-                lockUpdateReason: null,
-                warning: null,
-                error: {
-                  code: errCode,
-                  message: errMessage,
-                },
-              });
-              recentLines.push(`  [ERROR] ${sanitizeTerminalText(target)} (${errHint})`);
-            }
-            const s = summarizeAuditResults(results);
-            const summaryLine = `Completed (${results.length}/${targets.length}): PASS ${s.pass} · WARN ${s.warn} · BLOCK ${s.block} · ERROR ${s.errors}`;
-            progress.setSummary(summaryLine);
-            progress.setLines(recentLines);
-          }
-        }
+      const { results, warnings, abortError } = await runInteractiveBatchAudit(
+        home,
+        tui,
+        env,
+        targets,
+        { breadcrumb: 'Audit Installed Skills' }
       );
       if (abortError) {
         await tui.view({
@@ -1104,6 +1155,10 @@ async function interactiveAuditMenu(home, tui, env) {
           breadcrumb: 'Audit Installed Skills',
           title: 'Full Audit Results',
           warnings,
+          onRetryErrors: (erroredNames) =>
+            runInteractiveBatchAudit(home, tui, env, erroredNames, {
+              breadcrumb: 'Audit Installed Skills › Retry',
+            }),
         });
       }
     }

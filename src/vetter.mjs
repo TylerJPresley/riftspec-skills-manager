@@ -73,6 +73,8 @@ export const CLI_ADAPTERS = Object.freeze({
       '--no-themes',
       '--no-context-files',
       '--offline',
+      '--thinking',
+      'low',
       ...(model ? ['--model', model] : []),
     ],
     authEnvVars: Object.freeze([
@@ -650,6 +652,211 @@ function selectChunkFindings(allFindings, allFilePaths, bucketEntries, isFirstCh
       return true;
     });
   });
+}
+
+function deriveContextChunkBytes(contextWindowTokens) {
+  const n = Number(contextWindowTokens);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return Math.max(MIN_ADAPTIVE_SPLIT_BYTES, Math.floor(n * 0.55 * 3.5));
+}
+
+function readJsonFileSafe(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function extractContextTokensFromModelEntry(entry) {
+  if (!entry || typeof entry !== 'object') return null;
+  const raw =
+    entry.contextWindow ??
+    entry.context_window ??
+    entry.contextLength ??
+    entry.context_length ??
+    entry.max_model_len ??
+    entry.maxModelLen ??
+    null;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function findPiModelContextWindow(modelsJson, providerName, modelId) {
+  if (!modelsJson || typeof modelsJson !== 'object' || !modelId) return null;
+
+  const searchModelsCollection = (modelsCol) => {
+    if (Array.isArray(modelsCol)) {
+      for (const m of modelsCol) {
+        if (m && typeof m === 'object' && (m.id === modelId || m.name === modelId)) {
+          const tokens = extractContextTokensFromModelEntry(m);
+          if (tokens !== null) return tokens;
+        }
+      }
+    } else if (modelsCol && typeof modelsCol === 'object') {
+      const direct = modelsCol[modelId];
+      if (direct && typeof direct === 'object') {
+        const tokens = extractContextTokensFromModelEntry(direct);
+        if (tokens !== null) return tokens;
+      }
+    }
+    return null;
+  };
+
+  const providerMap =
+    modelsJson.providers && typeof modelsJson.providers === 'object' && !Array.isArray(modelsJson.providers)
+      ? modelsJson.providers
+      : modelsJson;
+
+  if (providerName && providerMap[providerName] && typeof providerMap[providerName] === 'object') {
+    const found = searchModelsCollection(providerMap[providerName].models ?? providerMap[providerName]);
+    if (found !== null) return found;
+  }
+
+  if (Array.isArray(modelsJson.models)) {
+    for (const m of modelsJson.models) {
+      if (
+        m &&
+        typeof m === 'object' &&
+        (m.id === modelId || m.name === modelId) &&
+        (!providerName || !m.provider || m.provider === providerName)
+      ) {
+        const tokens = extractContextTokensFromModelEntry(m);
+        if (tokens !== null) return tokens;
+      }
+    }
+  }
+
+  for (const val of Object.values(providerMap)) {
+    if (val && typeof val === 'object' && val.models) {
+      const found = searchModelsCollection(val.models);
+      if (found !== null) return found;
+    }
+  }
+
+  return null;
+}
+
+export async function resolveRunnerContextBytes(spec, { env = process.env, signal = null } = {}) {
+  if (!spec || typeof spec !== 'object') return null;
+
+  if (spec.mode === 'cli' && spec.cli?.harness === 'pi') {
+    const homeDir =
+      typeof env?.HOME === 'string' && env.HOME.trim().length > 0
+        ? env.HOME
+        : env === process.env
+          ? os.homedir()
+          : null;
+    if (!homeDir) return null;
+
+    const piAgentDir = path.join(homeDir, '.pi', 'agent');
+    const settings = readJsonFileSafe(path.join(piAgentDir, 'settings.json'));
+    const modelsJson = readJsonFileSafe(path.join(piAgentDir, 'models.json'));
+    if (!modelsJson) return null;
+
+    let providerName = typeof settings?.defaultProvider === 'string' ? settings.defaultProvider.trim() : null;
+    let modelId = typeof settings?.defaultModel === 'string' ? settings.defaultModel.trim() : null;
+
+    if (typeof spec.cli?.model === 'string' && spec.cli.model.trim().length > 0) {
+      const rawModel = spec.cli.model.trim();
+      const slashIdx = rawModel.indexOf('/');
+      if (slashIdx > 0 && slashIdx < rawModel.length - 1) {
+        providerName = rawModel.slice(0, slashIdx);
+        modelId = rawModel.slice(slashIdx + 1);
+      } else {
+        modelId = rawModel;
+      }
+    }
+
+    const tokens = findPiModelContextWindow(modelsJson, providerName, modelId);
+    return tokens !== null ? deriveContextChunkBytes(tokens) : null;
+  }
+
+  if (spec.mode === 'http' && spec.http?.baseUrl && spec.http?.model) {
+    try {
+      const normalized = normalizeHttpBaseUrl(spec.http.baseUrl);
+      const headers = {};
+      const apiKeyEnv = spec.http.apiKeyEnv ?? null;
+      if (apiKeyEnv && env && typeof env[apiKeyEnv] === 'string' && env[apiKeyEnv].length > 0) {
+        headers.Authorization = `Bearer ${env[apiKeyEnv]}`;
+      }
+      const res = await fetch(`${normalized}/v1/models`, {
+        method: 'GET',
+        headers,
+        signal: combineTimeoutAndSignal(DEFAULT_HTTP_PROBE_TIMEOUT_MS, signal),
+      });
+      if (!res.ok) return null;
+      const json = await res.json();
+      const list = Array.isArray(json?.data)
+        ? json.data
+        : Array.isArray(json?.models)
+          ? json.models
+          : [];
+      const match = list.find(
+        (m) => m && typeof m === 'object' && (m.id === spec.http.model || m.name === spec.http.model)
+      );
+      if (!match) return null;
+      const tokens = extractContextTokensFromModelEntry(match);
+      return tokens !== null ? deriveContextChunkBytes(tokens) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
+function parseTokenInt(raw) {
+  const cleaned = String(raw ?? '').replace(/,/g, '');
+  const n = Number.parseInt(cleaned, 10);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function computeOverflowNextLimit(err, bucketBytes, splitFloor) {
+  const msg = String(err?.message ?? '');
+  let payloadTokens = null;
+  let limitTokens = null;
+
+  // Pattern 1: "~792179 tokens ... window 262143" / "300000 tokens exceeds maximum context length 128000"
+  const m1 =
+    /~?(\d[\d,]*)\s*tokens?[\s\S]{0,120}?(?:context[_\s-]*(?:window|length)|window|limit|max(?:imum)?(?:\s+context(?:\s+length)?)?)\s*(?:of|is|:)?\s*(\d[\d,]*)/i.exec(
+      msg
+    );
+  if (m1) {
+    const a = parseTokenInt(m1[1]);
+    const b = parseTokenInt(m1[2]);
+    if (a && b && a > b) {
+      payloadTokens = a;
+      limitTokens = b;
+    }
+  }
+
+  // Pattern 2: "maximum context length is 128000 ... resulted in 300000 tokens"
+  if (!payloadTokens) {
+    const m2 =
+      /(?:maximum\s+context(?:\s+length)?|context[_\s-]*(?:window|length)|window)\s*(?:is|of|:)?\s*(\d[\d,]*)[\s\S]{0,120}?~?(\d[\d,]*)\s*tokens?/i.exec(
+        msg
+      );
+    if (m2) {
+      const lim = parseTokenInt(m2[1]);
+      const pay = parseTokenInt(m2[2]);
+      if (pay && lim && pay > lim) {
+        payloadTokens = pay;
+        limitTokens = lim;
+      }
+    }
+  }
+
+  if (payloadTokens && limitTokens && payloadTokens > limitTokens) {
+    const ratio = (limitTokens / payloadTokens) * 0.75;
+    const ratioLimit = Math.floor(bucketBytes * ratio);
+    if (ratioLimit > 0 && ratioLimit < bucketBytes) {
+      return Math.max(splitFloor, ratioLimit);
+    }
+  }
+
+  return Math.max(splitFloor, Math.floor(bucketBytes / 2));
 }
 
 export function isContextOverflowError(err) {
@@ -1395,13 +1602,22 @@ async function runChunkedStandaloneReview(
       ? Math.floor(Number(minSplitBytes))
       : MIN_ADAPTIVE_SPLIT_BYTES;
 
-  let learnedLimit =
+  const totalBytes = initialEntries.reduce((sum, e) => sum + e.payloadBytes, 0);
+  let learnedLimit;
+  if (
     maxChunkBytes !== null &&
     maxChunkBytes !== undefined &&
     Number.isFinite(Number(maxChunkBytes)) &&
     Number(maxChunkBytes) > 0
-      ? Math.floor(Number(maxChunkBytes))
-      : Infinity;
+  ) {
+    learnedLimit = Math.floor(Number(maxChunkBytes));
+  } else if (totalBytes > splitFloor) {
+    const discoveredBudget = await resolveRunnerContextBytes(spec, { env, signal });
+    learnedLimit =
+      Number.isFinite(discoveredBudget) && discoveredBudget > 0 ? discoveredBudget : Infinity;
+  } else {
+    learnedLimit = Infinity;
+  }
 
   let queue = packEntriesIntoBuckets(initialEntries, learnedLimit);
   let aggregateVerdict = 'PASS';
@@ -1470,7 +1686,7 @@ async function runChunkedStandaloneReview(
       });
     } catch (err) {
       if (!signal?.aborted && canSplit && isContextOverflowError(err)) {
-        const nextLimit = Math.max(splitFloor, Math.floor(bucketBytes / 2));
+        const nextLimit = computeOverflowNextLimit(err, bucketBytes, splitFloor);
         if (nextLimit < bucketBytes) {
           learnedLimit = Math.min(learnedLimit, nextLimit);
           const remainingEntries = queue.flat();

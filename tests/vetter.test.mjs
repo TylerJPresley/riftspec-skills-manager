@@ -28,6 +28,7 @@ import {
   readAudit,
   recordAudit,
   recordInstalledAudit,
+  resolveRunnerContextBytes,
   saveConfig,
   vetStandalone,
 } from '../src/vetter.mjs';
@@ -1151,7 +1152,7 @@ test('vetter: hermetic pi isolation flags, timeoutMs=0 (no wall-clock kill with 
   assert.equal(DEFAULT_TIMEOUT_MS, 300_000);
   assert.equal(MIN_ADAPTIVE_SPLIT_BYTES, 16_384);
 
-  // 1. Hermetic pi isolation flags
+  // 1. Hermetic pi isolation flags (including --thinking low)
   assert.deepEqual(CLI_ADAPTERS.pi.buildArgs(null), [
     '--print',
     '--no-tools',
@@ -1163,6 +1164,8 @@ test('vetter: hermetic pi isolation flags, timeoutMs=0 (no wall-clock kill with 
     '--no-themes',
     '--no-context-files',
     '--offline',
+    '--thinking',
+    'low',
   ]);
   assert.deepEqual(CLI_ADAPTERS.pi.buildArgs('local-model'), [
     '--print',
@@ -1175,6 +1178,8 @@ test('vetter: hermetic pi isolation flags, timeoutMs=0 (no wall-clock kill with 
     '--no-themes',
     '--no-context-files',
     '--offline',
+    '--thinking',
+    'low',
     '--model',
     'local-model',
   ]);
@@ -1297,6 +1302,11 @@ test('vetter: adaptive split-on-overflow starts full-skill, bisects on HTTP 413 
   const base = makeTempDir('rsm-adaptive-');
   const httpPayloadSizes = [];
   const httpSrv = await startLoopbackServer((req, res) => {
+    if (req.url !== '/v1/chat/completions') {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
     req.on('end', () => {
@@ -1408,6 +1418,153 @@ test('vetter: adaptive split-on-overflow starts full-skill, bisects on HTTP 413 
     );
     const afterTinyCount = fs.readFileSync(cliLogFile, 'utf8').trim().split('\n').length;
     assert.equal(afterTinyCount - beforeTinyCount, 2, 'tiny payload should attempt once + 1 retry (2 total), never infinite-bisect');
+  } finally {
+    await httpSrv.close();
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('vetter: resolveRunnerContextBytes discovers pi models.json and HTTP /v1/models contextWindow, and overflow token-ratio jumps in 1 step', async () => {
+  const base = makeTempDir('rsm-ctx-discover-');
+  const httpSrv = await startLoopbackServer((req, res) => {
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          data: [
+            { id: 'big-ctx-model', max_model_len: 131072 },
+            { id: 'tiny-ctx-model', context_window: 8192 },
+          ],
+        })
+      );
+      return;
+    }
+    if (req.url === '/v1/chat/completions') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        const prompt = body.messages[1].content;
+        const bytes = Buffer.byteLength(prompt, 'utf8');
+        // Simulate 413 with explicit token ratio: ~800000 tokens vs window 200000 when prompt > 12000 bytes
+        if (bytes > 12_000) {
+          res.writeHead(413, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'payload ~800000 tokens exceeds context window 200000' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ message: { content: 'VERDICT: PASS\n- Clean chunk\n' } }] }));
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  try {
+    // 1. Mocked HOME with ~/.pi/agent/settings.json + models.json -> exact Math.floor(262144 * 0.55 * 3.5) = 504627
+    const fakeHome = path.join(base, 'fake-home');
+    const piAgentDir = path.join(fakeHome, '.pi', 'agent');
+    fs.mkdirSync(piAgentDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(piAgentDir, 'settings.json'),
+      JSON.stringify({ defaultProvider: 'gx10', defaultModel: 'auto' })
+    );
+    fs.writeFileSync(
+      path.join(piAgentDir, 'models.json'),
+      JSON.stringify({
+        providers: {
+          gx10: {
+            models: [
+              { id: 'auto', contextWindow: 262144 },
+              { id: 'small', contextWindow: 32768 },
+            ],
+          },
+        },
+      })
+    );
+
+    const piDefaultBytes = await resolveRunnerContextBytes(
+      { mode: 'cli', cli: { harness: 'pi', model: null } },
+      { env: { HOME: fakeHome } }
+    );
+    assert.equal(piDefaultBytes, Math.floor(262144 * 0.55 * 3.5));
+
+    const piExplicitBytes = await resolveRunnerContextBytes(
+      { mode: 'cli', cli: { harness: 'pi', model: 'gx10/small' } },
+      { env: { HOME: fakeHome } }
+    );
+    assert.equal(piExplicitBytes, Math.floor(32768 * 0.55 * 3.5));
+
+    // Missing or corrupt files -> null
+    const emptyHome = path.join(base, 'empty-home');
+    fs.mkdirSync(emptyHome, { recursive: true });
+    assert.equal(
+      await resolveRunnerContextBytes(
+        { mode: 'cli', cli: { harness: 'pi', model: null } },
+        { env: { HOME: emptyHome } }
+      ),
+      null
+    );
+    const corruptHome = path.join(base, 'corrupt-home');
+    fs.mkdirSync(path.join(corruptHome, '.pi', 'agent'), { recursive: true });
+    fs.writeFileSync(path.join(corruptHome, '.pi', 'agent', 'models.json'), '{not-json');
+    assert.equal(
+      await resolveRunnerContextBytes(
+        { mode: 'cli', cli: { harness: 'pi', model: null } },
+        { env: { HOME: corruptHome } }
+      ),
+      null
+    );
+
+    // Other CLI harnesses -> null
+    assert.equal(
+      await resolveRunnerContextBytes(
+        { mode: 'cli', cli: { harness: 'claude', model: null } },
+        { env: { HOME: fakeHome } }
+      ),
+      null
+    );
+
+    // 2. HTTP /v1/models discovery returns derived safe byte budget (clamped at MIN_ADAPTIVE_SPLIT_BYTES)
+    const httpBigBytes = await resolveRunnerContextBytes({
+      mode: 'http',
+      http: { baseUrl: httpSrv.url, model: 'big-ctx-model', apiKeyEnv: null },
+    });
+    assert.equal(httpBigBytes, Math.floor(131072 * 0.55 * 3.5));
+
+    const httpTinyBytes = await resolveRunnerContextBytes({
+      mode: 'http',
+      http: { baseUrl: httpSrv.url, model: 'tiny-ctx-model', apiKeyEnv: null },
+    });
+    assert.equal(httpTinyBytes, Math.max(MIN_ADAPTIVE_SPLIT_BYTES, Math.floor(8192 * 0.55 * 3.5)));
+
+    // 3. Token-ratio overflow jump: 45KB skill hitting 413 ("~800000 tokens exceeds context window 200000")
+    // jumps straight to ~8.5KB in ONE overflow instead of multiple halvings!
+    const home = path.join(base, 'rsm-home');
+    saveConfig(home, {
+      mode: 'http',
+      http: { baseUrl: httpSrv.url, model: 'unknown-model-no-meta' },
+    });
+    const pkgRatio = path.join(base, 'pkg-ratio');
+    fs.mkdirSync(pkgRatio, { recursive: true });
+    fs.writeFileSync(path.join(pkgRatio, 'SKILL.md'), '---\nname: ratio-jump\ndescription: Ratio test\n---\nHeader\n');
+    for (let i = 1; i <= 5; i += 1) {
+      fs.writeFileSync(path.join(pkgRatio, `f${i}.txt`), `${'x'.repeat(90)}\n`.repeat(100)); // ~9KB each -> ~45KB total
+    }
+    stageSource(home, { source: pkgRatio });
+
+    let progressCalls = 0;
+    const ratioRes = await vetStandalone(home, 'ratio-jump', {
+      minSplitBytes: 2048,
+      onProgress: () => {
+        progressCalls += 1;
+      },
+    });
+    assert.equal(ratioRes.verdict, 'PASS');
+    assert.ok(ratioRes.chunkCount >= 5);
+    // 1 initial overflow + chunkCount succeeding calls (jumped straight to working size in 1 step!)
+    assert.equal(progressCalls, ratioRes.chunkCount + 1);
   } finally {
     await httpSrv.close();
     fs.rmSync(base, { recursive: true, force: true });
