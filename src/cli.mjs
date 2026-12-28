@@ -1165,6 +1165,132 @@ async function interactiveAuditMenu(home, tui, env) {
   }
 }
 
+function formatShortCommit(commit) {
+  const clean = sanitizeTerminalText(String(commit ?? ''));
+  if (clean.startsWith('tree-')) return clean.slice(0, 13);
+  return clean.slice(0, 8);
+}
+
+function buildManageListViewLines(res) {
+  const lines = [
+    { text: `Tracked (${res.tracked.length}) · Unmanaged (${res.untracked.length})`, tone: 'bold' },
+  ];
+
+  if (res.tracked.length === 0 && res.untracked.length === 0) {
+    lines.push('');
+    lines.push({ text: '  (no skills installed)', tone: 'dim' });
+    return lines;
+  }
+
+  if (res.tracked.length > 0) {
+    lines.push('');
+    const maxNameLen = Math.max(0, ...res.tracked.map((s) => sanitizeTerminalText(s.name).length));
+    for (const s of res.tracked) {
+      const verdict = sanitizeTerminalText(String(s.auditVerdict || 'UNKNOWN'));
+      const tag = `[${verdict}]`.padEnd(9);
+      const tone =
+        verdict === 'PASS'
+          ? 'green'
+          : verdict === 'WARN'
+            ? 'yellow'
+            : verdict === 'BLOCK'
+              ? 'red'
+              : 'dim';
+      const cleanName = sanitizeTerminalText(s.name).padEnd(maxNameLen);
+      const shortCommit = formatShortCommit(s.commit);
+      const missingSuffix = s.present ? '' : '  [MISSING]';
+      lines.push({
+        text: `  ${tag}  ${cleanName}  ${shortCommit} (${sanitizeTerminalText(s.sourceType)})${missingSuffix}`,
+        tone,
+      });
+    }
+  }
+
+  if (res.untracked.length > 0) {
+    lines.push('');
+    lines.push({ text: `Unmanaged (${res.untracked.length})`, tone: 'bold' });
+    for (const u of res.untracked) {
+      lines.push(`  - ${sanitizeTerminalText(u)}`);
+    }
+  }
+
+  return lines;
+}
+
+const VERIFY_SORT_RANK = Object.freeze({
+  MISSING: 0,
+  DRIFT: 1,
+  OK: 2,
+});
+
+function buildManageVerifyViewLines(res) {
+  const sorted = [...res.results].sort((a, b) => {
+    const ra = VERIFY_SORT_RANK[a.status] ?? 99;
+    const rb = VERIFY_SORT_RANK[b.status] ?? 99;
+    if (ra !== rb) return ra - rb;
+    return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+  });
+
+  const missingCount = sorted.filter((r) => r.status === 'MISSING').length;
+  const driftCount = sorted.filter((r) => r.status === 'DRIFT').length;
+  const okCount = sorted.filter((r) => r.status === 'OK').length;
+
+  const lines = [
+    res.ok
+      ? {
+          text: `Verify: OK (${res.results.length} tracked, ${res.untracked.length} unmanaged)`,
+          tone: 'green',
+        }
+      : {
+          text: `Verify: DRIFT/MISSING (${missingCount} MISSING · ${driftCount} DRIFT · ${okCount} OK · ${res.untracked.length} unmanaged)`,
+          tone: missingCount > 0 ? 'red' : 'yellow',
+        },
+  ];
+
+  if (sorted.length > 0) {
+    lines.push('');
+    const maxNameLen = Math.max(0, ...sorted.map((r) => sanitizeTerminalText(r.name).length));
+    for (const r of sorted) {
+      const cleanName = sanitizeTerminalText(r.name).padEnd(maxNameLen);
+      if (r.status === 'MISSING') {
+        lines.push({
+          text: `  [MISSING]  ${cleanName}  (${r.missing.length} file(s) missing)`,
+          tone: 'red',
+        });
+        for (const f of r.missing) {
+          lines.push({ text: `    missing:  ${sanitizeTerminalText(f)}`, tone: 'red' });
+        }
+      } else if (r.status === 'DRIFT') {
+        lines.push({
+          text: `  [DRIFT]    ${cleanName}  (modified=${r.modified.length}, added=${r.added.length}, missing=${r.missing.length})`,
+          tone: 'yellow',
+        });
+        for (const f of r.modified) {
+          lines.push({ text: `    modified: ${sanitizeTerminalText(f)}`, tone: 'yellow' });
+        }
+        for (const f of r.added) {
+          lines.push({ text: `    added:    ${sanitizeTerminalText(f)}`, tone: 'yellow' });
+        }
+        for (const f of r.missing) {
+          lines.push({ text: `    missing:  ${sanitizeTerminalText(f)}`, tone: 'yellow' });
+        }
+      } else {
+        lines.push({ text: `  [OK]       ${sanitizeTerminalText(r.name)}`, tone: 'green' });
+      }
+    }
+  }
+
+  if (res.untracked.length > 0) {
+    lines.push('');
+    lines.push({ text: `Unmanaged (${res.untracked.length})`, tone: 'dim' });
+    for (const u of res.untracked) {
+      lines.push({ text: `  - ${sanitizeTerminalText(u)}`, tone: 'dim' });
+    }
+  }
+
+  return lines;
+}
+
 async function interactiveManageMenu(home, tui, env) {
   while (true) {
     const choice = await tui.select({
@@ -1185,10 +1311,12 @@ async function interactiveManageMenu(home, tui, env) {
     try {
       if (choice === 'list') {
         const res = listSkills(home);
-        const lines = [
-          `Tracked (${res.tracked.length}): ${res.tracked.map((s) => `${s.name}[${s.auditVerdict}]`).join(', ') || 'none'}`,
-          `Unmanaged (${res.untracked.length}): ${res.untracked.join(', ') || 'none'}`,
-        ];
+        const lines = tui.fullScreen
+          ? buildManageListViewLines(res)
+          : [
+              `Tracked (${res.tracked.length}): ${res.tracked.map((s) => `${s.name}[${s.auditVerdict}]`).join(', ') || 'none'}`,
+              `Unmanaged (${res.untracked.length}): ${res.untracked.join(', ') || 'none'}`,
+            ];
         await tui.view({
           breadcrumb: 'Manage Skills › List',
           subtitle: 'Installed Skills',
@@ -1196,10 +1324,12 @@ async function interactiveManageMenu(home, tui, env) {
         });
       } else if (choice === 'verify') {
         const res = verifySkills(home);
-        const lines = [
-          `Verify: ${res.ok ? 'OK' : 'DRIFT/MISSING'} (${res.results.length} tracked, ${res.untracked.length} unmanaged)`,
-          ...res.results.map((r) => `  - ${r.name}: ${r.status}`),
-        ];
+        const lines = tui.fullScreen
+          ? buildManageVerifyViewLines(res)
+          : [
+              `Verify: ${res.ok ? 'OK' : 'DRIFT/MISSING'} (${res.results.length} tracked, ${res.untracked.length} unmanaged)`,
+              ...res.results.map((r) => `  - ${r.name}: ${r.status}`),
+            ];
         await tui.view({
           breadcrumb: 'Manage Skills › Verify',
           subtitle: 'Integrity Verification',

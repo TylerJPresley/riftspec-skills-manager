@@ -1664,3 +1664,87 @@ test('cli: full-screen Audit Installed Skills shows Retry N errored skill(s), re
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('cli: full-screen Manage Skills List renders 1-skill-per-line (>10 skills, zero horizontal truncation) and Verify surfaces MISSING/DRIFT first with file details', async () => {
+  const base = makeTempDir('rsm-tui-list-verify-');
+  try {
+    const home = path.join(base, 'home');
+    const envHeadless = { RSM_HOME: home, CI: '1' };
+    const { saveConfig } = await import('../src/vetter.mjs');
+    saveConfig(home, {
+      mode: 'http',
+      http: { baseUrl: 'http://127.0.0.1:11434', model: 'demo', apiKeyEnv: null },
+    });
+
+    const draftPass = path.join(base, 'pass.md');
+    fs.writeFileSync(draftPass, 'VERDICT: PASS\n- Clean\n');
+
+    // Install 12 tracked skills: a-ok-01..a-ok-10 (OK), y-drifted (DRIFT), z-missing (MISSING)
+    const names = [
+      ...Array.from({ length: 10 }, (_, i) => `a-ok-${String(i + 1).padStart(2, '0')}`),
+      'y-drifted',
+      'z-missing',
+    ];
+    for (const name of names) {
+      const pkg = makeSkillPackage(base, `pkg-${name}`, { name, body: `Body for ${name}\n` });
+      const mStg = createMockIo({ isTTY: false, env: envHeadless });
+      assert.equal(await runCli(['stage', pkg, '--json'], mStg.io), 0);
+      const dig = JSON.parse(mStg.getStdout()).data.digest;
+      assert.equal(await runCli(['vet', name, '--record', draftPass, '--json'], createMockIo({ isTTY: false, env: envHeadless }).io), 0);
+      assert.equal(await runCli(['apply', name, '--commit', dig, '--json'], createMockIo({ isTTY: false, env: envHeadless }).io), 0);
+    }
+
+    // Add 1 unmanaged skill
+    const unmDir = path.join(home, 'skills', 'unmanaged-demo');
+    fs.mkdirSync(unmDir, { recursive: true });
+    fs.writeFileSync(path.join(unmDir, 'SKILL.md'), '---\nname: unmanaged-demo\ndescription: Unmanaged\n---\n');
+
+    // Mutate y-drifted (modify SKILL.md, add extra.txt) and delete z-missing
+    fs.appendFileSync(path.join(home, 'skills', 'y-drifted', 'SKILL.md'), 'tampered line\n');
+    fs.writeFileSync(path.join(home, 'skills', 'y-drifted', 'extra.txt'), 'unexpected\n');
+    fs.rmSync(path.join(home, 'skills', 'z-missing'), { recursive: true, force: true });
+
+    const m = createRawTtyIo({ RSM_HOME: home }, { columns: 90, rows: 32 });
+    const p = runCli([], m.io);
+    let pos = await m.waitFor('Add Skills');
+    m.io.stdin.write('3'); // Manage Skills
+    pos = await m.waitFor('List tracked and unmanaged skills', pos);
+
+    // 1. List: all 12 tracked skills + unmanaged rendered on separate lines (zero single-line comma truncation!)
+    const listStart = m.getStdout().length;
+    m.io.stdin.write('1'); // List
+    pos = await m.waitFor('unmanaged-demo', listStart);
+    const listOut = m.getStdout().slice(listStart);
+    assert.ok(listOut.includes('Tracked (12) · Unmanaged (1)'));
+    assert.ok(listOut.includes('a-ok-01'));
+    assert.ok(listOut.includes('a-ok-10'));
+    assert.ok(listOut.includes('y-drifted'));
+    assert.ok(listOut.includes('z-missing'));
+    assert.equal(listOut.includes('a-ok-01[PASS], a-ok-02[PASS]'), false, 'must not pack skills onto one comma-joined line');
+    m.io.stdin.write('q');
+    pos = await m.waitFor('Verify integrity', pos);
+
+    // 2. Verify: MISSING (z-missing) and DRIFT (y-drifted) sorted ABOVE OK (a-ok-01), with exact drifted file paths shown!
+    const verifyStart = m.getStdout().length;
+    m.io.stdin.write('2'); // Verify
+    pos = await m.waitFor('a-ok-01', verifyStart);
+    const verifyOut = m.getStdout().slice(verifyStart);
+    const idxMissing = verifyOut.indexOf('z-missing');
+    const idxDrift = verifyOut.indexOf('y-drifted');
+    const idxOk = verifyOut.indexOf('a-ok-01');
+    assert.ok(idxMissing !== -1 && idxDrift !== -1 && idxOk !== -1);
+    assert.ok(idxMissing < idxDrift && idxDrift < idxOk, 'expected MISSING -> DRIFT -> OK sort order');
+    assert.ok(verifyOut.includes('modified: SKILL.md'), 'expected modified file path under DRIFT entry');
+    assert.ok(verifyOut.includes('added:    extra.txt'), 'expected added file path under DRIFT entry');
+    assert.ok(verifyOut.includes('missing:  SKILL.md'), 'expected missing file path under MISSING entry');
+
+    m.io.stdin.write('q');
+    pos = await m.waitFor('Manage Skills', pos);
+    m.io.stdin.write('q');
+    pos = await m.waitFor('Add Skills', pos);
+    m.io.stdin.write('q');
+    assert.equal(await p, 0);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

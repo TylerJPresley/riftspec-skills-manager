@@ -377,7 +377,7 @@ export function createTuiSession({
 
   function ensureKeypressReady() {
     if (!keypressInitialized) {
-      readline.emitKeypressEvents(stdin);
+      readline.emitKeypressEvents(stdin, { escapeCodeTimeout: 50 });
       keypressInitialized = true;
     }
   }

@@ -1073,3 +1073,42 @@ test('tui: withSpinner pins progress.setSummary(), renders full terminal height 
   assert.ok(plainLast.includes('  [PASS] skill-6'));
   assert.ok(plainLast.includes('  [PASS] skill-10'));
 });
+
+test('tui: bare Esc responds in < 200ms (escapeCodeTimeout: 50) while multi-byte arrow keys still parse cleanly', async () => {
+  const tty = makeRawTty(80, 20);
+  const sess = createTuiSession({
+    stdin: tty.stdin,
+    stdout: tty.stdout,
+    env: { TERM: 'xterm-256color' },
+    isTTY: true,
+    signalTarget: new EventEmitter(),
+  });
+  sess.enter();
+  try {
+    // 1. Multi-byte arrow sequence still moves selection cleanly
+    const pNav = sess.select({
+      breadcrumb: 'Nav',
+      items: [
+        { id: 'first', label: 'First' },
+        { id: 'second', label: 'Second' },
+      ],
+    });
+    tty.stdin.write('\x1b[B\r');
+    assert.equal(await pNav, 'second');
+
+    // 2. Bare Esc resolves back (null) in < 200ms (well below Node default 500ms)
+    const pEsc = sess.select({
+      breadcrumb: 'Back',
+      items: [{ id: 'a', label: 'A' }],
+      allowBack: true,
+    });
+    const t0 = Date.now();
+    tty.stdin.write('\x1b');
+    const res = await pEsc;
+    const elapsed = Date.now() - t0;
+    assert.equal(res, null);
+    assert.ok(elapsed < 200, `expected bare Esc to resolve in <200ms, took ${elapsed}ms`);
+  } finally {
+    sess.exit();
+  }
+});
