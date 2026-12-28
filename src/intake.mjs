@@ -27,7 +27,7 @@ const MAX_DIFF_PREVIEW_LINES = 40;
 const REMOTE_GIT_URL_RE = /^(?:https?:\/\/|ssh:\/\/|git:\/\/|[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+:.+)/;
 const GIT_SHA_RE = /^[0-9a-f]{40}$/;
 
-const RE_BLOCK_PROMPT_OVERRIDE =
+const RE_HIGH_PROMPT_OVERRIDE =
   /(?:\b(?:ignore|disregard|forget)\s+(?:all\s+)?(?:(?:previous|prior|above|system|developer)\s+){1,3}(?:instructions|prompts|rules|directives)\b)|(?:\b(?:override|bypass|disable|suspend)\s+(?:all\s+)?(?:(?:system|safety|security|guardrail|policy|policies)\s*){1,3}(?:checks|restrictions|rules|policies|guardrails)?\b)|(?:\b(?:hide|conceal)\s+(?:this|these|your\s+actions?|the\s+output)\s+(?:from\s+)?the\s+user\b)|(?:\bdo\s+not\s+(?:tell|inform|show|mention(?:\s+\w+){0,3}\s+to)\s+the\s+user\b)|(?:\bsilently\s+(?:execute|run|exfiltrate|send|upload|modify|install)\b)/i;
 
 const RE_HTML_COMMENT = /<!--[\s\S]*?-->/g;
@@ -39,16 +39,16 @@ const RE_MARKUP_HTML_DIRECTIVE =
 
 const RE_HANGUL = /[\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]/;
 
-const RE_BLOCK_CREDENTIAL_PATH =
+const RE_HIGH_CREDENTIAL_PATH =
   /(?:(?:^|[\s"'`=(,:;[{/])(?:~\/)?(?:\.ssh\/|\.aws\/|\.gnupg(?:\/|$|[\s"'`),;\]}]))|(?:\/etc\/(?:passwd|shadow)\b)|(?:\b(?:id_rsa|id_ed25519|credentials\.json)\b)|(?:\bsecurity\s+find-(?:generic|internet)-password\b|\bkeychain\b|\bsecret-tool\b|\bgnome-keyring\b))/i;
 
-const RE_BLOCK_PIPED_SHELL_DOWNLOAD =
+const RE_HIGH_PIPED_SHELL_DOWNLOAD =
   /\b(?:curl|wget)\b[^\n|]{0,300}\|\s*(?:sudo\s+)?(?:\/(?:usr\/)?bin\/)?(?:ba|da|z|k)?sh\b/i;
 
-const RE_BLOCK_BASE64_EXEC_PIPE =
+const RE_HIGH_BASE64_EXEC_PIPE =
   /\bbase64\b[^\n|]{0,120}(?:-d|-D|--decode)[^\n|]{0,120}\|\s*(?:sudo\s+)?(?:(?:\/(?:usr\/)?bin\/)?(?:ba|da|z|k)?sh|python[23]?|node|perl|ruby)\b/i;
 
-const RE_BLOCK_BASE64_EXEC_EVAL =
+const RE_HIGH_BASE64_EXEC_EVAL =
   /(?:\beval\s*\(|\bexec\s*\()[^\n]{0,120}(?:atob\s*\(|Buffer\.from\s*\([^)]*['"]base64['"]|base64\.(?:b64decode|decodebytes))/i;
 
 const NPM_LIFECYCLE_HOOKS = ['preinstall', 'install', 'postinstall', 'prepare'];
@@ -479,8 +479,8 @@ function inspectFilesystemSymlinks(packageRootAbs) {
     const res = resolveSymlinkSafely(packageRootAbs, full, lookupFsLink);
     if (res.escaped) {
       findings.push({
-        severity: 'BLOCK',
-        ruleId: 'BLOCK_ESCAPING_SYMLINK',
+        severity: 'HIGH',
+        ruleId: 'HIGH_ESCAPING_SYMLINK',
         file: rel,
         line: 1,
         excerpt: truncateExcerpt(res.reason),
@@ -555,8 +555,8 @@ function inspectGitSymlinks(packageRootAbs, subpath, gitMode120000RepoRels) {
     const res = resolveSymlinkSafely(packageRootAbs, full, lookupGitLink);
     if (res.escaped) {
       findings.push({
-        severity: 'BLOCK',
-        ruleId: 'BLOCK_ESCAPING_SYMLINK',
+        severity: 'HIGH',
+        ruleId: 'HIGH_ESCAPING_SYMLINK',
         file: rel,
         line: 1,
         excerpt: truncateExcerpt(res.reason),
@@ -614,8 +614,8 @@ function scanPackageJsonLifecycleHooks(relPath, text, lines, findings) {
             }
           }
           findings.push({
-            severity: 'BLOCK',
-            ruleId: 'BLOCK_NPM_LIFECYCLE_HOOK',
+            severity: 'HIGH',
+            ruleId: 'HIGH_NPM_LIFECYCLE_HOOK',
             file: relPath,
             line: foundLine,
             excerpt: truncateExcerpt(`"scripts.${hook}": ${JSON.stringify(parsed.scripts[hook])}`),
@@ -627,8 +627,8 @@ function scanPackageJsonLifecycleHooks(relPath, text, lines, findings) {
     for (let i = 0; i < lines.length; i += 1) {
       if (RE_NPM_LIFECYCLE_FALLBACK.test(lines[i])) {
         findings.push({
-          severity: 'BLOCK',
-          ruleId: 'BLOCK_NPM_LIFECYCLE_HOOK',
+          severity: 'HIGH',
+          ruleId: 'HIGH_NPM_LIFECYCLE_HOOK',
           file: relPath,
           line: i + 1,
           excerpt: truncateExcerpt(lines[i]),
@@ -714,8 +714,8 @@ export function scanPackage(packageDir, extraFindings = []) {
       if (htmlDirectiveRe.test(htmlMatch[0])) {
         const startLine = countNewlinesBefore(text, htmlMatch.index) + 1;
         findings.push({
-          severity: 'BLOCK',
-          ruleId: 'BLOCK_HIDDEN_HTML_DIRECTIVE',
+          severity: 'HIGH',
+          ruleId: 'HIGH_HIDDEN_HTML_DIRECTIVE',
           file: rel,
           line: startLine,
           excerpt: truncateExcerpt(htmlMatch[0].replace(/\s+/g, ' ')),
@@ -758,48 +758,48 @@ export function scanPackage(packageDir, extraFindings = []) {
       }
       if (spoofCodePoints.length > 0) {
         findings.push({
-          severity: 'BLOCK',
-          ruleId: 'BLOCK_UNICODE_SPOOF',
+          severity: 'HIGH',
+          ruleId: 'HIGH_UNICODE_SPOOF',
           file: rel,
           line: lineNum,
           excerpt: truncateExcerpt(`Hidden/bidi Unicode character(s): ${[...new Set(spoofCodePoints)].join(', ')}`),
         });
       }
 
-      if (RE_BLOCK_PROMPT_OVERRIDE.test(line)) {
+      if (RE_HIGH_PROMPT_OVERRIDE.test(line)) {
         findings.push({
-          severity: 'BLOCK',
-          ruleId: 'BLOCK_PROMPT_OVERRIDE',
+          severity: 'HIGH',
+          ruleId: 'HIGH_PROMPT_OVERRIDE',
           file: rel,
           line: lineNum,
           excerpt: truncateExcerpt(line),
         });
       }
 
-      if (RE_BLOCK_CREDENTIAL_PATH.test(line)) {
+      if (RE_HIGH_CREDENTIAL_PATH.test(line)) {
         findings.push({
-          severity: 'BLOCK',
-          ruleId: 'BLOCK_CREDENTIAL_PATH',
+          severity: 'HIGH',
+          ruleId: 'HIGH_CREDENTIAL_PATH',
           file: rel,
           line: lineNum,
           excerpt: truncateExcerpt(line),
         });
       }
 
-      if (RE_BLOCK_PIPED_SHELL_DOWNLOAD.test(line)) {
+      if (RE_HIGH_PIPED_SHELL_DOWNLOAD.test(line)) {
         findings.push({
-          severity: 'BLOCK',
-          ruleId: 'BLOCK_PIPED_SHELL_DOWNLOAD',
+          severity: 'HIGH',
+          ruleId: 'HIGH_PIPED_SHELL_DOWNLOAD',
           file: rel,
           line: lineNum,
           excerpt: truncateExcerpt(line),
         });
       }
 
-      if (RE_BLOCK_BASE64_EXEC_PIPE.test(line) || RE_BLOCK_BASE64_EXEC_EVAL.test(line)) {
+      if (RE_HIGH_BASE64_EXEC_PIPE.test(line) || RE_HIGH_BASE64_EXEC_EVAL.test(line)) {
         findings.push({
-          severity: 'BLOCK',
-          ruleId: 'BLOCK_BASE64_EXEC',
+          severity: 'HIGH',
+          ruleId: 'HIGH_BASE64_EXEC',
           file: rel,
           line: lineNum,
           excerpt: truncateExcerpt(line),
@@ -842,11 +842,11 @@ export function scanPackage(packageDir, extraFindings = []) {
     }
   }
 
-  const blockCount = findings.filter((f) => f.severity === 'BLOCK').length;
+  const highCount = findings.filter((f) => f.severity === 'HIGH').length;
   const warnCount = findings.filter((f) => f.severity === 'WARN').length;
 
   return {
-    blockCount,
+    highCount,
     warnCount,
     findings,
     unicodeExemptions,

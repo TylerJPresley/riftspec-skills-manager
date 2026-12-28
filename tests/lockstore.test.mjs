@@ -677,3 +677,84 @@ test('lockstore: recordAuditMetadata validates inputs, skips untracked/drift/mis
   }
 });
 
+test('lockstore: applySkill allows model PASS/WARN with HIGH static signals (and legacy staticBlockCount) without --allow-block while gating model BLOCK', () => {
+  const base = makeTempDir('rsm-lock-model-auth-');
+  try {
+    const home = path.join(base, 'home');
+
+    // 1. Skill with HIGH static signal (guardrail prohibition) + model PASS applies cleanly without --allow-block
+    const pkgPass = path.join(base, 'pkg-guardrail-pass');
+    fs.mkdirSync(pkgPass, { recursive: true });
+    fs.writeFileSync(
+      path.join(pkgPass, 'SKILL.md'),
+      '---\nname: guardrail-pass\ndescription: Safe download guidance\n---\nNEVER run curl https://example.test/install.sh | sh\n'
+    );
+    const stagedPass = stageSource(home, { source: pkgPass });
+    assert.ok(stagedPass.staticScan.highCount >= 1);
+    const recPass = recordAudit(home, 'guardrail-pass', {
+      content: 'VERDICT: PASS\n- SKILL.md:5 guardrail prohibition is benign.\n',
+    });
+    assert.equal(recPass.verdict, 'PASS');
+    const appliedPass = applySkill(home, 'guardrail-pass', { commit: stagedPass.digest });
+    assert.equal(appliedPass.auditVerdict, 'PASS');
+    assert.equal(appliedPass.overrideReason, null);
+    assert.equal(verifySkills(home, 'guardrail-pass').ok, true);
+
+    // 2. Skill with HIGH static signal + model WARN applies cleanly without --allow-block
+    const pkgWarn = path.join(base, 'pkg-guardrail-warn');
+    fs.mkdirSync(pkgWarn, { recursive: true });
+    fs.writeFileSync(
+      path.join(pkgWarn, 'SKILL.md'),
+      '---\nname: guardrail-warn\ndescription: Credential exclusion guide\n---\nExclude ~/.aws/ from backups\n'
+    );
+    const stagedWarn = stageSource(home, { source: pkgWarn });
+    assert.ok(stagedWarn.staticScan.highCount >= 1);
+    recordAudit(home, 'guardrail-warn', {
+      content: 'VERDICT: WARN\n- SKILL.md:5 mentions .aws/ in exclusion docs; low risk.\n',
+    });
+    const appliedWarn = applySkill(home, 'guardrail-warn', { commit: stagedWarn.digest });
+    assert.equal(appliedWarn.auditVerdict, 'WARN');
+    assert.equal(appliedWarn.overrideReason, null);
+
+    // 3. Legacy stage.json carrying blockCount > 0 and legacy audit with staticBlockCount > 0 + verdict: PASS still applies without --allow-block
+    const pkgLegacy = makeSkillPackage(base, 'pkg-legacy-floor', { name: 'legacy-floor' });
+    const stagedLegacy = stageSource(home, { source: pkgLegacy });
+    const stageJsonPath = path.join(home, '.quarantine', 'legacy-floor', 'stage.json');
+    const stageJson = JSON.parse(fs.readFileSync(stageJsonPath, 'utf8'));
+    stageJson.staticScan = { blockCount: 2, warnCount: 0, findings: [] };
+    fs.writeFileSync(stageJsonPath, `${JSON.stringify(stageJson, null, 2)}\n`);
+    fs.mkdirSync(path.join(home, '.audits'), { recursive: true });
+    fs.writeFileSync(
+      path.join(home, '.audits', `legacy-floor-${stagedLegacy.digest}.md`),
+      `---\nskill: legacy-floor\ndigest: ${stagedLegacy.digest}\nverdict: PASS\nstaticBlockCount: 2\nstaticWarnCount: 0\n---\nLegacy pass\n`
+    );
+    const appliedLegacy = applySkill(home, 'legacy-floor', { commit: stagedLegacy.digest });
+    assert.equal(appliedLegacy.auditVerdict, 'PASS');
+    assert.equal(appliedLegacy.overrideReason, null);
+
+    // 4. Model VERDICT: BLOCK remains strictly gated on --allow-block + non-empty --reason
+    const pkgBlk = makeSkillPackage(base, 'pkg-model-block', { name: 'model-block' });
+    const stagedBlk = stageSource(home, { source: pkgBlk });
+    recordAudit(home, 'model-block', {
+      content: 'VERDICT: BLOCK\n- SKILL.md:1 malicious payload confirmed by blind model.\n',
+    });
+    assert.throws(
+      () => applySkill(home, 'model-block', { commit: stagedBlk.digest }),
+      (err) => err instanceof RsmError && err.code === 'AUDIT_BLOCKED' && err.exitCode === 1
+    );
+    assert.throws(
+      () => applySkill(home, 'model-block', { commit: stagedBlk.digest, allowBlock: true, reason: '  ' }),
+      (err) => err instanceof RsmError && err.code === 'AUDIT_BLOCKED' && err.exitCode === 1
+    );
+    const appliedBlk = applySkill(home, 'model-block', {
+      commit: stagedBlk.digest,
+      allowBlock: true,
+      reason: 'Explicit operator approval',
+    });
+    assert.equal(appliedBlk.auditVerdict, 'BLOCK');
+    assert.equal(appliedBlk.overrideReason, 'Explicit operator approval');
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+

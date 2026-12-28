@@ -349,10 +349,7 @@ export function applySkill(home, name, { commit, allowBlock = false, reason = nu
     );
   }
 
-  const isBlocked =
-    audit.verdict === 'BLOCK' ||
-    (audit.staticBlockCount ?? 0) > 0 ||
-    (staged.staticScan?.blockCount ?? 0) > 0;
+  const isBlocked = audit.verdict === 'BLOCK';
   const trimmedReason = typeof reason === 'string' ? reason.trim().replace(/\r?\n/g, ' ') : '';
   if (isBlocked && (!allowBlock || trimmedReason.length === 0)) {
     throw new RsmError(
