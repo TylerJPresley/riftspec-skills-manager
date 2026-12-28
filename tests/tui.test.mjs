@@ -15,6 +15,7 @@ import {
   stripAnsi,
   truncateToWidth,
   visibleLength,
+  wrapLineToWidth,
 } from '../src/tui.mjs';
 
 function makeRawTty(columns = 80, rows = 24) {
@@ -581,8 +582,10 @@ test('tui: full-screen view bounds 60 lines to 16-row viewport with accurate ran
       }
     }
     const plain = stripAnsi(tty.getOutput());
-    assert.match(plain, /Lines 1–\d+ of 60/);
-    assert.match(plain, /Lines \d+–60 of 60/);
+    const expectedWrappedTotal = lines.reduce((sum, l) => sum + wrapLineToWidth(l, 49).length, 0);
+    assert.ok(expectedWrappedTotal > 60, '60 long lines must wrap into >60 display lines');
+    assert.match(plain, new RegExp(`Lines 1–\\d+ of ${expectedWrappedTotal}`));
+    assert.match(plain, new RegExp(`Lines \\d+–${expectedWrappedTotal} of ${expectedWrappedTotal}`));
 
     const pEsc = sess.view({ breadcrumb: 'Audit Report', lines: ['one'] });
     tty.stdin.write('q');
@@ -1108,6 +1111,103 @@ test('tui: bare Esc responds in < 200ms (escapeCodeTimeout: 50) while multi-byte
     const elapsed = Date.now() - t0;
     assert.equal(res, null);
     assert.ok(elapsed < 200, `expected bare Esc to resolve in <200ms, took ${elapsed}ms`);
+  } finally {
+    sess.exit();
+  }
+});
+
+test('tui: wrapLineToWidth wraps on word boundaries with bullet hanging indent, hard-wraps long URLs/SHAs, and handles narrow widths', () => {
+  // 1. Short & empty lines pass through unchanged
+  assert.deepEqual(wrapLineToWidth('', 40), ['']);
+  assert.deepEqual(wrapLineToWidth('Short line', 40), ['Short line']);
+
+  // 2. Bullet with leading spaces gets hanging indent aligned under content
+  const bullet = '  - SKILL.md:12 Official guardrail text forbidding piped remote shell downloads safely';
+  const wrappedBullet = wrapLineToWidth(bullet, 36);
+  assert.ok(wrappedBullet.length >= 3, `expected >= 3 wrapped lines, got ${JSON.stringify(wrappedBullet)}`);
+  assert.ok(wrappedBullet[0].startsWith('  - SKILL.md:12'));
+  for (let i = 1; i < wrappedBullet.length; i += 1) {
+    assert.ok(wrappedBullet[i].startsWith('    '), `expected 4-space hanging indent on line ${i}: ${JSON.stringify(wrappedBullet[i])}`);
+  }
+  for (const line of wrappedBullet) {
+    assert.ok([...line].length <= 36, `wrapped line exceeded 36 chars: ${line}`);
+  }
+  assert.equal(wrappedBullet.map((l) => l.trim()).join(' '), bullet.trim());
+
+  // 3. Numbered list item hanging indent
+  const numbered = '  12. Inspect every static high-risk signal in surrounding context before issuing verdict';
+  const wrappedNum = wrapLineToWidth(numbered, 34);
+  assert.ok(wrappedNum.length >= 3);
+  assert.ok(wrappedNum[1].startsWith('      '), `expected 6-space hanging indent: ${JSON.stringify(wrappedNum[1])}`);
+  for (const line of wrappedNum) {
+    assert.ok([...line].length <= 34);
+  }
+
+  // 4. Long unbroken URL/SHA hard-wraps without exceeding maxWidth
+  const longUrl = '  - https://example.com/' + 'a1b2c3d4e5'.repeat(6);
+  const wrappedUrl = wrapLineToWidth(longUrl, 28);
+  assert.ok(wrappedUrl.length >= 3);
+  for (const line of wrappedUrl) {
+    assert.ok([...line].length <= 28, `hard-wrapped line exceeded 28 chars: ${line}`);
+  }
+  assert.equal(wrappedUrl.map((l) => l.trim()).join(''), longUrl.trim());
+
+  // 5. Narrow terminal clamps hanging indent so content still makes progress cleanly
+  const deepIndent = '            - deeply indented narrow terminal test words';
+  const wrappedNarrow = wrapLineToWidth(deepIndent, 16);
+  assert.ok(wrappedNarrow.length >= 3);
+  for (const line of wrappedNarrow) {
+    assert.ok([...line].length <= 16, `narrow line exceeded 16 chars: ${line}`);
+  }
+});
+
+test('tui: full-screen view() word-wraps long styled bullets with tone preserved, zero ellipsis truncation, and accurate resize scrolling', async () => {
+  const tty = makeRawTty(46, 14);
+  const sess = createTuiSession({
+    stdin: tty.stdin,
+    stdout: tty.stdout,
+    env: { TERM: 'xterm-256color', NO_COLOR: '' },
+    isTTY: true,
+    signalTarget: new EventEmitter(),
+  });
+  sess.enter();
+  try {
+    const longReportLine =
+      '- SKILL.md:42 This blind security review finding explains in full detail why the guardrail prohibition is completely benign and safe to install.';
+    const longStyledLine =
+      '  [HIGH] HIGH_PIPED_SHELL_DOWNLOAD SKILL.md:42 — NEVER run curl https://example.test/install.sh | bash in production environments';
+    const pView = sess.view({
+      breadcrumb: 'Audit › demo',
+      subtitle: 'Blind Review Report',
+      lines: [
+        'VERDICT: PASS',
+        longReportLine,
+        { text: longStyledLine, tone: 'red' },
+      ],
+    });
+    tty.stdin.write('\x1b[F'); // End
+    tty.stdin.write('\x1b[H'); // Home
+    // Resize wider and re-render cleanly
+    tty.stdout.columns = 70;
+    tty.stdout.emit('resize');
+    tty.stdin.write('\r');
+    assert.equal(await pView, true);
+
+    const firstFrame = tty.getFrames()[0];
+    const firstFrameLines = firstFrame.split('\r\n');
+    // Body lines (between top rule and indicator/bottom rule) must have ZERO ellipsis truncation
+    const bodyPlain = firstFrameLines
+      .slice(4, -2)
+      .map((l) => stripAnsi(l))
+      .join('\n');
+    assert.equal(bodyPlain.includes('…'), false, `expected zero ellipsis truncation in wrapped view body:\n${bodyPlain}`);
+
+    // Every wrapped piece of the red styled line retains red ANSI (\x1b[31m)
+    const allOut = tty.getOutput();
+    const redMatches = allOut.match(/\x1b\[31m[^\x1b]+\x1b\[0m/g) || [];
+    assert.ok(redMatches.length >= 2, `expected red tone preserved across wrapped lines, got ${redMatches.length}`);
+    // Full end of longReportLine ("safe to install.") is visible without truncation
+    assert.ok(stripAnsi(allOut).includes('safe to install.'), 'expected full end of wrapped report line visible');
   } finally {
     sess.exit();
   }

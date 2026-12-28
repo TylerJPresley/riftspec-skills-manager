@@ -177,7 +177,60 @@ function applyTone(text, tone, palette) {
   }
 }
 
-function normalizeViewLines(lines, palette, useColor) {
+export function wrapLineToWidth(text, maxWidth) {
+  const raw = String(text ?? '');
+  const limit = Number.isFinite(Number(maxWidth)) ? Math.floor(Number(maxWidth)) : 0;
+  if (limit <= 0) return [raw];
+  const chars = [...raw];
+  if (chars.length <= limit) return [raw];
+
+  const prefixMatch = raw.match(/^([ \t]*)(?:(?:[-*•]|\d+\.)[ \t]+)?/);
+  const rawPrefixLen = prefixMatch ? [...prefixMatch[0]].length : 0;
+  const minContent = Math.min(limit, Math.max(8, Math.floor(limit / 2)));
+  const maxIndent = Math.max(0, limit - minContent);
+  const hangingIndent = ' '.repeat(Math.min(rawPrefixLen, maxIndent));
+
+  const out = [];
+  let pos = 0;
+  while (pos < chars.length) {
+    const isFirst = out.length === 0;
+    const prefix = isFirst ? '' : hangingIndent;
+    const avail = Math.max(1, limit - prefix.length);
+    if (chars.length - pos <= avail) {
+      out.push(prefix + chars.slice(pos).join(''));
+      break;
+    }
+
+    const end = pos + avail;
+    const minBreak = isFirst ? Math.min(rawPrefixLen, end) : pos;
+    let breakAt = -1;
+    if (/[ \t]/.test(chars[end])) {
+      breakAt = end;
+    } else {
+      for (let i = end - 1; i > minBreak; i -= 1) {
+        if (/[ \t]/.test(chars[i])) {
+          breakAt = i;
+          break;
+        }
+      }
+    }
+
+    if (breakAt > pos) {
+      const seg = chars.slice(pos, breakAt).join('').replace(/[ \t]+$/, '');
+      out.push(prefix + seg);
+      pos = breakAt;
+      while (pos < chars.length && /[ \t]/.test(chars[pos])) {
+        pos += 1;
+      }
+    } else {
+      out.push(prefix + chars.slice(pos, end).join(''));
+      pos = end;
+    }
+  }
+  return out.length > 0 ? out : [''];
+}
+
+function normalizeViewEntries(lines) {
   if (lines === undefined || lines === null) return [];
   const arr = Array.isArray(lines) ? lines : [lines];
   const out = [];
@@ -186,13 +239,12 @@ function normalizeViewLines(lines, palette, useColor) {
     if (typeof item === 'object' && !Array.isArray(item) && Object.prototype.hasOwnProperty.call(item, 'text')) {
       const tone = typeof item.tone === 'string' ? item.tone : null;
       for (const part of String(item.text ?? '').split(/\r?\n/)) {
-        const clean = sanitizeTerminalText(part);
-        out.push(useColor && tone ? applyTone(clean, tone, palette) : clean);
+        out.push({ text: sanitizeTerminalText(part), tone });
       }
       continue;
     }
     for (const part of String(item).split(/\r?\n/)) {
-      out.push(sanitizeTerminalText(part));
+      out.push({ text: sanitizeTerminalText(part), tone: null });
     }
   }
   return out;
@@ -1244,7 +1296,7 @@ export function createTuiSession({
   }
 
   async function view({ breadcrumb = '', subtitle = '', lines = [], footerHint } = {}) {
-    const flatLines = normalizeViewLines(lines, palette, colorOn);
+    const entries = normalizeViewEntries(lines);
 
     if (!fullScreen) {
       if (typeof subtitle === 'string' && subtitle.length > 0) {
@@ -1252,8 +1304,8 @@ export function createTuiSession({
           stdout.write(`${l}\n`);
         }
       }
-      for (const l of flatLines) {
-        stdout.write(`${l}\n`);
+      for (const entry of entries) {
+        stdout.write(`${colorOn && entry.tone ? applyTone(entry.text, entry.tone, palette) : entry.text}\n`);
       }
       return true;
     }
@@ -1261,6 +1313,7 @@ export function createTuiSession({
     ensureKeypressReady();
     let offset = 0;
     let lastBodyHeight = 3;
+    let lastWrappedCount = entries.length;
     const hint =
       footerHint ?? '↑/↓/PgUp/PgDn Scroll  ·  Enter Continue  ·  Esc/q Back  ·  Ctrl+C Exit';
 
@@ -1271,7 +1324,15 @@ export function createTuiSession({
         footerHint: hint,
         reserveIndicator: false,
       });
-      const needsScroll = flatLines.length > probe.bodyHeight;
+      const wrappedLines = [];
+      for (const entry of entries) {
+        for (const part of wrapLineToWidth(entry.text, probe.columns)) {
+          wrappedLines.push(colorOn && entry.tone ? applyTone(part, entry.tone, palette) : part);
+        }
+      }
+      lastWrappedCount = wrappedLines.length;
+
+      const needsScroll = wrappedLines.length > probe.bodyHeight;
       const chrome = needsScroll
         ? buildChrome({
             breadcrumb,
@@ -1282,13 +1343,13 @@ export function createTuiSession({
         : probe;
       lastBodyHeight = chrome.bodyHeight;
 
-      const maxOffset = Math.max(0, flatLines.length - chrome.bodyHeight);
+      const maxOffset = Math.max(0, wrappedLines.length - chrome.bodyHeight);
       offset = Math.max(0, Math.min(offset, maxOffset));
 
-      const bodyLines = flatLines.slice(offset, offset + chrome.bodyHeight);
+      const bodyLines = wrappedLines.slice(offset, offset + chrome.bodyHeight);
       const indicatorLine = needsScroll
         ? palette.dim(
-            `Lines ${offset + 1}–${Math.min(flatLines.length, offset + chrome.bodyHeight)} of ${flatLines.length}`
+            `Lines ${offset + 1}–${Math.min(wrappedLines.length, offset + chrome.bodyHeight)} of ${wrappedLines.length}`
           )
         : null;
 
@@ -1321,7 +1382,7 @@ export function createTuiSession({
           finish(reject, new TuiInterruptError('SIGINT', 130));
           return;
         }
-        const maxOffset = Math.max(0, flatLines.length - lastBodyHeight);
+        const maxOffset = Math.max(0, lastWrappedCount - lastBodyHeight);
         if (key?.name === 'up' || str === 'k') {
           offset = Math.max(0, offset - 1);
           render();

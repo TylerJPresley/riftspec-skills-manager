@@ -26,9 +26,10 @@ Node.js 20+ ES modules (`.mjs`), zero external `npm` runtime dependencies, built
 - `bin/rsm.mjs` — Executable CLI entry point delegating to `src/cli.mjs`.
 - `src/` — Domain modules organized by blueprint part:
   - `src/paths.mjs` — Shared resolved `<home>` layout (`RSM_HOME` / `--home` / `~/.agents`) and skill-name validation.
-  - `src/intake.mjs` — Quarantine fetch (hardened `git` / local dir), `SKILL.md` discovery, static `BLOCK`/`WARN` scanner, trigger-collision analysis, diff summary, and read-only `check`.
+  - `src/intake.mjs` — Quarantine fetch (hardened `git` / local dir), `SKILL.md` discovery, internal static `HIGH`/`WARN` risk-signal scanner, trigger-collision analysis, diff summary, and read-only `check`.
   - `src/vetter.mjs` — `$PATH` headless runner detection, execution-isolation rating, `rsm-config.json`, non-executing blind brief builder with per-run random nonce, HTTP/CLI runner adapters, and `.audits/` persistence.
   - `src/lockstore.mjs` — Canonical `skills-lock.json`, strict `apply` gate, atomic `.backups/`, SHA-256 `verify`, `rollback`, `remove`, and zero-overwrite `adopt`.
+  - `src/tui.mjs` — Zero-dependency full-screen alternate-screen redraw TUI (with line-oriented fallback, word-wrapped report viewer, live progress spinner, `NO_COLOR`/`TERM=dumb` adaptation, and unconditional `SIGINT`/`SIGTERM` teardown).
   - `src/cli.mjs` — Guided 4-item interactive TTY menu, headless subcommands, `--json` formatting, and non-TTY fail-safe guards.
 - `skills/riftspec-skills-manager/` — Bundled companion global agent skill (`SKILL.md`).
 - `scripts/install.mjs` — Local installer for `~/.local/bin/rsm` and `~/.agents/skills/riftspec-skills-manager/`.
@@ -49,7 +50,7 @@ Node.js 20+ ES modules (`.mjs`), zero external `npm` runtime dependencies, built
 
 ## PR review guidelines
 
-- Flag: failing or missing `node gate.mjs` checks, weakened test assertions, shell interpolation, missing Git execution-hardening flags, weakened static `BLOCK` floor, external npm dependencies, secrets or personal paths, or out-of-scope changes.
+- Flag: failing or missing `node gate.mjs` checks, weakened test assertions, shell interpolation, missing Git execution-hardening flags, weakened blind-model `BLOCK` apply gate, external npm dependencies, secrets or personal paths, or out-of-scope changes.
 - Ignore: generated `_internal/` working state (gitignored).
 
 Licenses allowed: MIT
