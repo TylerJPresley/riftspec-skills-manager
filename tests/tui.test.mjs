@@ -1,0 +1,700 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import test from 'node:test';
+
+import {
+  ANSI,
+  TuiInterruptError,
+  colorsEnabled,
+  createPalette,
+  createTuiSession,
+  getTerminalSize,
+  shouldUseFullScreenTui,
+  stripAnsi,
+  truncateToWidth,
+  visibleLength,
+} from '../src/tui.mjs';
+
+function makeRawTty(columns = 80, rows = 24) {
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  stdin.isTTY = true;
+  stdout.isTTY = true;
+  stdout.columns = columns;
+  stdout.rows = rows;
+  stdin.isRaw = false;
+  stdin.rawHistory = [];
+  stdin.setRawMode = (value) => {
+    stdin.isRaw = Boolean(value);
+    stdin.rawHistory.push(Boolean(value));
+  };
+  let output = '';
+  stdout.on('data', (chunk) => {
+    output += chunk.toString('utf8');
+  });
+  return {
+    stdin,
+    stdout,
+    getOutput: () => output,
+    getFrames: () => output.split(ANSI.clearHome).slice(1),
+  };
+}
+
+function makeFallbackTty(scriptedLines = '') {
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  stdin.isTTY = true;
+  stdout.isTTY = true;
+  let output = '';
+  stdout.on('data', (chunk) => {
+    output += chunk.toString('utf8');
+  });
+  if (scriptedLines !== null) {
+    stdin.end(scriptedLines);
+  }
+  return {
+    stdin,
+    stdout,
+    getOutput: () => output,
+  };
+}
+
+test('tui: ANSI constants and TuiInterruptError contract', () => {
+  assert.equal(ANSI.altScreenEnter, '\x1b[?1049h');
+  assert.equal(ANSI.altScreenExit, '\x1b[?1049l');
+  assert.equal(ANSI.cursorHide, '\x1b[?25l');
+  assert.equal(ANSI.cursorShow, '\x1b[?25h');
+  assert.equal(ANSI.clearHome, '\x1b[2J\x1b[H');
+  assert.equal(Object.isFrozen(ANSI), true);
+
+  const errInt = new TuiInterruptError();
+  assert.ok(errInt instanceof Error);
+  assert.equal(errInt.name, 'TuiInterruptError');
+  assert.equal(errInt.code, 'TUI_INTERRUPTED');
+  assert.equal(errInt.signal, 'SIGINT');
+  assert.equal(errInt.exitCode, 130);
+
+  const errTerm = new TuiInterruptError('SIGTERM');
+  assert.equal(errTerm.signal, 'SIGTERM');
+  assert.equal(errTerm.exitCode, 143);
+});
+
+test('tui: shouldUseFullScreenTui checks TTY, setRawMode, and TERM=dumb', () => {
+  const tty = makeRawTty();
+  assert.equal(
+    shouldUseFullScreenTui({ stdin: tty.stdin, stdout: tty.stdout, env: { TERM: 'xterm-256color' } }),
+    true
+  );
+  assert.equal(
+    shouldUseFullScreenTui({ stdin: tty.stdin, stdout: tty.stdout, env: { TERM: 'dumb' } }),
+    false
+  );
+  assert.equal(
+    shouldUseFullScreenTui({ stdin: tty.stdin, stdout: tty.stdout, env: { TERM: 'DUMB' } }),
+    false
+  );
+  assert.equal(
+    shouldUseFullScreenTui({
+      stdin: tty.stdin,
+      stdout: tty.stdout,
+      env: { TERM: 'xterm-256color' },
+      isTTY: false,
+    }),
+    false
+  );
+
+  const noRaw = makeFallbackTty(null);
+  assert.equal(
+    shouldUseFullScreenTui({
+      stdin: noRaw.stdin,
+      stdout: noRaw.stdout,
+      env: { TERM: 'xterm-256color' },
+      isTTY: true,
+    }),
+    false
+  );
+});
+
+test('tui: colorsEnabled respects NO_COLOR precedence over FORCE_COLOR/CLICOLOR_FORCE and TERM=dumb', () => {
+  assert.equal(
+    colorsEnabled({ env: { NO_COLOR: '1', FORCE_COLOR: '1', CLICOLOR_FORCE: '1' }, isTTY: true }),
+    false
+  );
+  assert.equal(
+    colorsEnabled({ env: { NO_COLOR: '0', FORCE_COLOR: '3' }, isTTY: true }),
+    false
+  );
+  assert.equal(colorsEnabled({ env: { NO_COLOR: '', TERM: 'xterm-256color' }, isTTY: true }), true);
+  assert.equal(colorsEnabled({ env: { TERM: 'dumb' }, isTTY: true }), false);
+  assert.equal(colorsEnabled({ env: { TERM: 'xterm-256color' }, isTTY: false }), false);
+
+  const onPal = createPalette(true);
+  assert.equal(onPal.cyan('hi'), '\x1b[36mhi\x1b[0m');
+  assert.equal(onPal.green('ok'), '\x1b[32mok\x1b[0m');
+  assert.equal(onPal.yellow('warn'), '\x1b[33mwarn\x1b[0m');
+  assert.equal(onPal.red('bad'), '\x1b[31mbad\x1b[0m');
+  assert.equal(onPal.dim('d'), '\x1b[2md\x1b[0m');
+  assert.equal(onPal.bold('b'), '\x1b[1mb\x1b[0m');
+  assert.equal(onPal.inverse('i'), '\x1b[7mi\x1b[0m');
+
+  const offPal = createPalette(false);
+  assert.equal(offPal.cyan('hi'), 'hi');
+  assert.equal(offPal.bold('b'), 'b');
+  assert.equal(offPal.inverse('i'), 'i');
+});
+
+test('tui: getTerminalSize resolves stdout, env, defaults, and minimum clamps', () => {
+  assert.deepEqual(getTerminalSize({ stdout: { columns: 100, rows: 35 }, env: { COLUMNS: '60', LINES: '20' } }), {
+    columns: 100,
+    rows: 35,
+  });
+  assert.deepEqual(getTerminalSize({ stdout: {}, env: { COLUMNS: '72', LINES: '18' } }), {
+    columns: 72,
+    rows: 18,
+  });
+  assert.deepEqual(getTerminalSize({ stdout: {}, env: {} }), {
+    columns: 80,
+    rows: 24,
+  });
+  assert.deepEqual(getTerminalSize({ stdout: { columns: 5, rows: 4 }, env: {} }), {
+    columns: 20,
+    rows: 10,
+  });
+});
+
+test('tui: stripAnsi, visibleLength, and truncateToWidth preserve ANSI safely without wrapping', () => {
+  const pal = createPalette(true);
+  const styled = pal.cyan('abcdefghijklmnopqrstuvwxyz0123456789');
+  assert.equal(stripAnsi(styled), 'abcdefghijklmnopqrstuvwxyz0123456789');
+  assert.equal(visibleLength(styled), 36);
+
+  const trunc = truncateToWidth(styled, 20);
+  assert.equal(visibleLength(trunc), 20);
+  assert.ok(trunc.includes('…'));
+  assert.ok(trunc.endsWith('\x1b[0m'));
+  assert.equal(stripAnsi(trunc), 'abcdefghijklmnopqrs…');
+
+  // Unstyled overflow should not add spurious reset
+  const plainTrunc = truncateToWidth('1234567890', 5);
+  assert.equal(plainTrunc, '1234…');
+  assert.equal(visibleLength(plainTrunc), 5);
+
+  // Styled prefix that already reset before truncation should not add extra reset
+  const mixed = `${pal.green('ok')} 1234567890`;
+  const mixedTrunc = truncateToWidth(mixed, 6);
+  assert.equal(stripAnsi(mixedTrunc), 'ok 12…');
+  assert.equal(mixedTrunc.endsWith('12…'), true);
+
+  // Boundary widths and Unicode code points
+  assert.equal(truncateToWidth(styled, 0), '');
+  assert.equal(truncateToWidth(styled, -4), '');
+  assert.equal(truncateToWidth(styled, 1), '…');
+  assert.equal(truncateToWidth('short', 10), 'short');
+  assert.equal(visibleLength('❯ αβγ'), 5);
+  assert.equal(truncateToWidth('😀😁😂😃😄', 3), '😀😁…');
+});
+
+test('tui: full-screen enter/exit lifecycle is idempotent and preempts SIGINT/SIGTERM listeners', async () => {
+  const tty = makeRawTty(70, 16);
+  const sig = new EventEmitter();
+  const order = [];
+  sig.on('SIGINT', () => {
+    order.push(`existing-sigint:raw=${tty.stdin.isRaw}:exited=${tty.getOutput().includes(ANSI.altScreenExit)}`);
+  });
+  sig.on('SIGTERM', () => {
+    order.push(`existing-sigterm:raw=${tty.stdin.isRaw}:exited=${tty.getOutput().includes(ANSI.altScreenExit)}`);
+  });
+
+  const sess = createTuiSession({
+    stdin: tty.stdin,
+    stdout: tty.stdout,
+    env: { TERM: 'xterm-256color' },
+    isTTY: true,
+    version: '0.2.0',
+    signalTarget: sig,
+  });
+  assert.equal(sess.mode, 'full-screen-tui');
+
+  sess.enter();
+  sess.enter(); // idempotent
+  assert.equal((tty.getOutput().match(/\x1b\[\?1049h/g) || []).length, 1);
+  assert.equal(tty.stdin.isRaw, true);
+
+  const pending = sess.select({
+    breadcrumb: 'Main',
+    items: [{ id: 'a', label: 'A' }],
+  });
+
+  // External SIGINT must tear down terminal BEFORE pre-existing listener runs
+  sig.emit('SIGINT');
+  await assert.rejects(pending, (err) => err instanceof TuiInterruptError && err.exitCode === 130 && err.signal === 'SIGINT');
+  assert.deepEqual(order, ['existing-sigint:raw=false:exited=true']);
+
+  // Calling exit() again in a finally block must remain strictly idempotent
+  sess.exit();
+  sess.exit();
+  assert.equal((tty.getOutput().match(/\x1b\[\?1049l/g) || []).length, 1);
+  assert.equal((tty.getOutput().match(/\x1b\[\?25h/g) || []).length, 1);
+  assert.equal(tty.stdin.rawHistory.at(-1), false);
+  assert.equal(sig.listenerCount('SIGINT'), 1); // only the pre-existing listener remains
+  assert.equal(sig.listenerCount('SIGTERM'), 1);
+
+  // Re-enter and test SIGTERM preemption as well
+  const tty2 = makeRawTty(70, 16);
+  const sig2 = new EventEmitter();
+  let sawRestored = false;
+  sig2.on('SIGTERM', () => {
+    sawRestored = tty2.stdin.isRaw === false && tty2.getOutput().includes(ANSI.altScreenExit);
+  });
+  const sess2 = createTuiSession({
+    stdin: tty2.stdin,
+    stdout: tty2.stdout,
+    env: { TERM: 'xterm-256color' },
+    isTTY: true,
+    signalTarget: sig2,
+  });
+  sess2.enter();
+  const pending2 = sess2.select({ breadcrumb: 'Main', items: [{ id: 'x', label: 'X' }] });
+  sig2.emit('SIGTERM');
+  await assert.rejects(pending2, (err) => err instanceof TuiInterruptError && err.exitCode === 143 && err.signal === 'SIGTERM');
+  assert.equal(sawRestored, true);
+  assert.equal(sig2.listenerCount('SIGTERM'), 1);
+});
+
+test('tui: full-screen select supports navigation, disabled skipping, quick numbers, resize, and bounded 40-item scrolling', async () => {
+  const tty = makeRawTty(60, 16);
+  const sig = new EventEmitter();
+  const sess = createTuiSession({
+    stdin: tty.stdin,
+    stdout: tty.stdout,
+    env: { TERM: 'xterm-256color' },
+    isTTY: true,
+    version: '0.2.0',
+    getStatus: () => ({ model: 'claude (default)', tracked: 3, unmanaged: 1 }),
+    signalTarget: sig,
+  });
+  sess.enter();
+  try {
+    // 1. 40 items on a 16-row terminal: bounded viewport + PgDn/End/Home/↑/↓
+    const items40 = Array.from({ length: 40 }, (_, i) => ({
+      id: `item-${i}`,
+      label: `Skill Option ${i} with a deliberately very long description to verify clamping`,
+      badge: i % 2 === 0 ? '[safe · no tools]' : undefined,
+    }));
+    const pScroll = sess.select({ breadcrumb: 'Skills', items: items40 });
+    tty.stdin.write('\x1b[B'); // down -> 1
+    tty.stdin.write('\x1b[6~'); // PgDn
+    tty.stdin.write('\x1b[F'); // End -> 39
+    tty.stdin.write('\x1b[H'); // Home -> 0
+    tty.stdin.write('k'); // wrap up -> 39
+    tty.stdin.write('j'); // wrap down -> 0
+    tty.stdin.write('\x1b[B\r'); // down -> 1, Enter
+    assert.equal(await pScroll, 'item-1');
+
+    const frames = tty.getFrames();
+    assert.ok(frames.length >= 6);
+    for (const frame of frames) {
+      const lines = frame.split('\r\n');
+      assert.ok(lines.length <= 16, `expected <= 16 lines, got ${lines.length}`);
+      for (const line of lines) {
+        assert.ok(visibleLength(line) <= 60, `line exceeded 60 cols: ${stripAnsi(line)}`);
+      }
+    }
+    const plainAll = stripAnsi(tty.getOutput());
+    assert.match(plainAll, /Riftspec Skills Manager \(rsm v0\.2\.0\) › Skills/);
+    assert.match(plainAll, /Model: claude \(default\)\s+·\s+Tracked: 3\s+·\s+Unmanaged: 1/);
+    assert.match(plainAll, /Showing 1–\d+ of 40/);
+    assert.match(plainAll, /Showing \d+–40 of 40/);
+
+    // 2. Quick pick 1-9 skips disabled item and picks enabled item
+    const pQuick = sess.select({
+      breadcrumb: 'Quick',
+      items: [
+        { id: 'one', label: 'One' },
+        { id: 'two', label: 'Two', disabled: true },
+        { id: 'three', label: 'Three' },
+      ],
+    });
+    tty.stdin.write('2'); // disabled, ignored
+    tty.stdin.write('3'); // picks 'three' immediately
+    assert.equal(await pQuick, 'three');
+
+    // 3. Resize redraw + q cancels when allowBack=true
+    const pBack = sess.select({
+      breadcrumb: 'Backable',
+      items: [{ id: 'a', label: 'A' }],
+      allowBack: true,
+    });
+    const framesBeforeResize = tty.getFrames().length;
+    tty.stdout.columns = 60;
+    tty.stdout.emit('resize');
+    assert.ok(tty.getFrames().length > framesBeforeResize);
+    tty.stdin.write('q');
+    assert.equal(await pBack, null);
+
+    // 4. allowBack=false ignores q
+    const pNoBack = sess.select({
+      breadcrumb: 'Mandatory',
+      items: [{ id: 'only', label: 'Only' }],
+      allowBack: false,
+    });
+    tty.stdin.write('q\r');
+    assert.equal(await pNoBack, 'only');
+  } finally {
+    sess.exit();
+  }
+});
+
+test('tui: full-screen NO_COLOR omits all ANSI SGR color codes while preserving plain labels', async () => {
+  const tty = makeRawTty(80, 20);
+  const sig = new EventEmitter();
+  const sess = createTuiSession({
+    stdin: tty.stdin,
+    stdout: tty.stdout,
+    env: { TERM: 'xterm-256color', NO_COLOR: '1', FORCE_COLOR: '1' },
+    isTTY: true,
+    version: '0.2.0',
+    getStatus: () => ({ model: 'demo', tracked: 1, unmanaged: 0 }),
+    signalTarget: sig,
+  });
+  sess.enter();
+  try {
+    const p = sess.select({
+      breadcrumb: 'Configure Model',
+      items: [
+        { id: 'http', label: 'Local API server', badge: '[safest · no tools]' },
+        { id: 'codex', label: 'codex', badge: '[warning · tools active]' },
+      ],
+    });
+    tty.stdin.write('\r');
+    assert.equal(await p, 'http');
+  } finally {
+    sess.exit();
+  }
+  const out = tty.getOutput();
+  // Zero SGR color sequences (\x1b[...m)
+  assert.equal(/\x1b\[[0-9;]*m/.test(out), false);
+  assert.match(out, /\[safest · no tools\]/);
+  assert.match(out, /\[warning · tools active\]/);
+});
+
+test('tui: full-screen input supports editing, Backspace, Ctrl+U, empty validation, Esc, and cursor restore', async () => {
+  const tty = makeRawTty(80, 20);
+  const sig = new EventEmitter();
+  const sess = createTuiSession({
+    stdin: tty.stdin,
+    stdout: tty.stdout,
+    env: { TERM: 'xterm-256color' },
+    isTTY: true,
+    signalTarget: sig,
+  });
+  sess.enter();
+  try {
+    const p1 = sess.input({
+      breadcrumb: 'Add Skills',
+      prompt: 'Source URL:',
+      allowEmpty: false,
+    });
+    // Empty submit triggers warning instead of resolving
+    tty.stdin.write('\r');
+    // Type, clear with Ctrl+U, type again with backspace, submit
+    tty.stdin.write('wrong\x15hello😀\x7f!\r');
+    assert.equal(await p1, 'hello!');
+
+    // Verify cursor was shown during input and hidden again after
+    const outAfter1 = tty.getOutput();
+    assert.ok(outAfter1.includes(ANSI.cursorShow));
+    assert.ok(outAfter1.lastIndexOf(ANSI.cursorHide) > outAfter1.lastIndexOf(ANSI.cursorShow));
+
+    // Esc cancels -> null
+    const p2 = sess.input({ breadcrumb: 'Add Skills', prompt: 'Source URL:' });
+    tty.stdin.write('abc\x1b');
+    assert.equal(await p2, null);
+
+    // Ctrl+C interrupts with exit 130
+    const p3 = sess.input({ breadcrumb: 'Add Skills', prompt: 'Source URL:' });
+    tty.stdin.write('\x03');
+    await assert.rejects(p3, (err) => err instanceof TuiInterruptError && err.exitCode === 130);
+  } finally {
+    sess.exit();
+  }
+});
+
+test('tui: full-screen confirm honors defaultYes, toggle keys, y/n/Esc, and Ctrl+C', async () => {
+  const tty = makeRawTty(80, 20);
+  const sig = new EventEmitter();
+  const sess = createTuiSession({
+    stdin: tty.stdin,
+    stdout: tty.stdout,
+    env: { TERM: 'xterm-256color' },
+    isTTY: true,
+    signalTarget: sig,
+  });
+  sess.enter();
+  try {
+    // Default false: Enter returns false
+    const p1 = sess.confirm({ breadcrumb: 'Apply', message: 'Apply skill?', defaultYes: false });
+    tty.stdin.write('\r');
+    assert.equal(await p1, false);
+
+    // Toggle right + Enter -> true
+    const p2 = sess.confirm({ breadcrumb: 'Apply', message: 'Apply skill?', defaultYes: false });
+    tty.stdin.write('\x1b[C\r');
+    assert.equal(await p2, true);
+
+    // Direct 'y' and 'n'
+    const p3 = sess.confirm({ breadcrumb: 'Apply', message: 'Continue?', defaultYes: false });
+    tty.stdin.write('y');
+    assert.equal(await p3, true);
+
+    const p4 = sess.confirm({ breadcrumb: 'Apply', message: 'Continue?', defaultYes: true });
+    tty.stdin.write('q');
+    assert.equal(await p4, false);
+
+    // Ctrl+C -> TuiInterruptError(130)
+    const p5 = sess.confirm({ breadcrumb: 'Apply', message: 'Continue?', defaultYes: false });
+    tty.stdin.write('\x03');
+    await assert.rejects(p5, (err) => err instanceof TuiInterruptError && err.exitCode === 130);
+  } finally {
+    sess.exit();
+  }
+});
+
+test('tui: full-screen withSpinner renders synchronously, uses ASCII under NO_COLOR, and cleans up timers on success/error/Ctrl+C', async () => {
+  const tty = makeRawTty(80, 16);
+  const sig = new EventEmitter();
+  const sess = createTuiSession({
+    stdin: tty.stdin,
+    stdout: tty.stdout,
+    env: { TERM: 'xterm-256color', NO_COLOR: '1' },
+    isTTY: true,
+    signalTarget: sig,
+  });
+  sess.enter();
+  try {
+    let sawFrame0Sync = false;
+    const res = await sess.withSpinner({ breadcrumb: 'Stage', message: 'Fetching repository...' }, async () => {
+      sawFrame0Sync = tty.getOutput().includes('| Fetching repository...');
+      await new Promise((r) => setTimeout(r, 110));
+      return 'done';
+    });
+    assert.equal(res, 'done');
+    assert.equal(sawFrame0Sync, true);
+    assert.equal(tty.stdin.listenerCount('keypress'), 0);
+
+    // Error propagation cleans up timer & keypress listener
+    await assert.rejects(
+      sess.withSpinner({ breadcrumb: 'Stage', message: 'Failing task...' }, async () => {
+        throw new Error('boom');
+      }),
+      /boom/
+    );
+    assert.equal(tty.stdin.listenerCount('keypress'), 0);
+
+    // Ctrl+C aborts spinner cleanly
+    const pSpin = sess.withSpinner({ breadcrumb: 'Vet', message: 'Running audit...' }, () => new Promise(() => {}));
+    tty.stdin.write('\x03');
+    await assert.rejects(pSpin, (err) => err instanceof TuiInterruptError && err.exitCode === 130);
+    assert.equal(tty.stdin.listenerCount('keypress'), 0);
+  } finally {
+    sess.exit();
+  }
+
+  // Colored mode uses Braille spinner frame 0 synchronously
+  const colorTty = makeRawTty(80, 16);
+  const colorSess = createTuiSession({
+    stdin: colorTty.stdin,
+    stdout: colorTty.stdout,
+    env: { TERM: 'xterm-256color', NO_COLOR: '' },
+    isTTY: true,
+    signalTarget: new EventEmitter(),
+  });
+  colorSess.enter();
+  try {
+    let sawBrailleSync = false;
+    await colorSess.withSpinner({ breadcrumb: 'Stage', message: 'Syncing...' }, async () => {
+      sawBrailleSync = stripAnsi(colorTty.getOutput()).includes('⠋ Syncing...');
+    });
+    assert.equal(sawBrailleSync, true);
+  } finally {
+    colorSess.exit();
+  }
+});
+
+test('tui: sanitizes untrusted ANSI/OSC escape sequences in labels, details, and view lines', async () => {
+  const tty = makeRawTty(80, 16);
+  const sess = createTuiSession({
+    stdin: tty.stdin,
+    stdout: tty.stdout,
+    env: { TERM: 'xterm-256color', NO_COLOR: '1' },
+    isTTY: true,
+    getStatus: () => ({ model: '\x1b]52;c;evil\x07safe-model', tracked: 0, unmanaged: 0 }),
+    signalTarget: new EventEmitter(),
+  });
+  sess.enter();
+  try {
+    const p = sess.view({
+      breadcrumb: 'Inspect',
+      lines: ['\x1b[31minjected\x1b[0m line', 'osc \x1b]0;title\x07clean'],
+    });
+    tty.stdin.write('\r');
+    assert.equal(await p, true);
+  } finally {
+    sess.exit();
+  }
+  const out = tty.getOutput();
+  assert.equal(/\x1b\]/.test(out), false, 'OSC sequence must be stripped');
+  assert.equal(/\x1b\[31m/.test(out), false, 'untrusted SGR sequence must be stripped');
+  assert.match(out, /safe-model/);
+  assert.match(out, /injected line/);
+  assert.match(out, /osc clean/);
+});
+
+test('tui: full-screen view bounds 60 lines to 16-row viewport with accurate range indicator and Enter/Esc exit', async () => {
+  const tty = makeRawTty(50, 16);
+  const sig = new EventEmitter();
+  const sess = createTuiSession({
+    stdin: tty.stdin,
+    stdout: tty.stdout,
+    env: { TERM: 'xterm-256color' },
+    isTTY: true,
+    signalTarget: sig,
+  });
+  sess.enter();
+  try {
+    const lines = Array.from({ length: 60 }, (_, i) => `Report line ${i + 1}: ${'x'.repeat(60)}`);
+    const pView = sess.view({ breadcrumb: 'Audit Report', subtitle: 'Findings', lines });
+    tty.stdin.write('\x1b[B'); // down
+    tty.stdin.write('\x1b[6~'); // PgDn
+    tty.stdin.write('\x1b[F'); // End
+    tty.stdin.write('\x1b[H'); // Home
+    tty.stdin.write('\r'); // Enter -> true
+    assert.equal(await pView, true);
+
+    for (const frame of tty.getFrames()) {
+      const frameLines = frame.split('\r\n');
+      assert.ok(frameLines.length <= 16, `expected <= 16 lines, got ${frameLines.length}`);
+      for (const l of frameLines) {
+        assert.ok(visibleLength(l) <= 50, `line exceeded 50 cols: ${stripAnsi(l)}`);
+      }
+    }
+    const plain = stripAnsi(tty.getOutput());
+    assert.match(plain, /Lines 1–\d+ of 60/);
+    assert.match(plain, /Lines \d+–60 of 60/);
+
+    const pEsc = sess.view({ breadcrumb: 'Audit Report', lines: ['one'] });
+    tty.stdin.write('q');
+    assert.equal(await pEsc, false);
+  } finally {
+    sess.exit();
+  }
+});
+
+test('tui: line-fallback mode works end-to-end with zero ANSI escapes (no setRawMode and TERM=dumb)', async () => {
+  const script = [
+    '99', // invalid selection -> re-prompts
+    '2', // selects 'update'
+    'beta', // case-insensitive label/id match
+    '0', // back -> null
+    'https://example.com/repo.git', // input value
+    '', // input defaultValue
+    '', // input allowEmpty -> ''
+    '', // input !allowEmpty -> null
+    'maybe', // confirm invalid -> re-prompts
+    'y', // confirm -> true
+    '', // confirm defaultYes=false -> false
+    '',
+  ].join('\n');
+
+  const fb = makeFallbackTty(script);
+  const sig = new EventEmitter();
+  const sess = createTuiSession({
+    stdin: fb.stdin,
+    stdout: fb.stdout,
+    env: { TERM: 'dumb' },
+    isTTY: true,
+    version: '0.2.0',
+    signalTarget: sig,
+  });
+  assert.equal(sess.mode, 'line-fallback');
+
+  sess.enter();
+  try {
+    const picked1 = await sess.select({
+      breadcrumb: 'Main Menu',
+      items: [
+        { id: 'add', label: 'Add Skills' },
+        { id: 'update', label: 'Update Skills' },
+      ],
+    });
+    assert.equal(picked1, 'update');
+
+    const picked2 = await sess.select({
+      breadcrumb: 'Pick',
+      items: [
+        { id: 'alpha', label: 'Alpha' },
+        { id: 'beta', label: 'Beta' },
+      ],
+    });
+    assert.equal(picked2, 'beta');
+
+    const picked3 = await sess.select({
+      breadcrumb: 'Pick',
+      items: [{ id: 'alpha', label: 'Alpha' }],
+      allowBack: true,
+    });
+    assert.equal(picked3, null);
+
+    assert.equal(await sess.input({ prompt: 'Source:' }), 'https://example.com/repo.git');
+    assert.equal(await sess.input({ prompt: 'URL:', defaultValue: 'http://127.0.0.1:11434' }), 'http://127.0.0.1:11434');
+    assert.equal(await sess.input({ prompt: 'API Key Env:', allowEmpty: true }), '');
+    assert.equal(await sess.input({ prompt: 'Required:', allowEmpty: false }), null);
+
+    assert.equal(await sess.confirm({ message: 'Apply?', defaultYes: false }), true);
+    assert.equal(await sess.confirm({ message: 'Remove?', defaultYes: false }), false);
+
+    const spinRes = await sess.withSpinner({ message: 'Checking...' }, async () => 42);
+    assert.equal(spinRes, 42);
+
+    const viewed = await sess.view({ lines: ['Line A', 'Line B'] });
+    assert.equal(viewed, true);
+  } finally {
+    sess.exit();
+  }
+
+  const out = fb.getOutput();
+  assert.equal(/\x1b/.test(out), false, 'line-fallback must emit zero ANSI escape sequences');
+  assert.match(out, /Invalid selection\./);
+  assert.match(out, /1\. Add Skills/);
+  assert.match(out, /2\. Update Skills/);
+  assert.match(out, /Checking\.\.\./);
+  assert.match(out, /Line A\nLine B\n/);
+});
+
+test('tui: Node subprocess with spinner and session teardown exits cleanly with zero dangling handles', () => {
+  const script = `
+    import { PassThrough } from 'node:stream';
+    import { createTuiSession } from './src/tui.mjs';
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    stdin.isTTY = true;
+    stdout.isTTY = true;
+    stdout.columns = 80;
+    stdout.rows = 24;
+    stdin.setRawMode = () => {};
+    const sess = createTuiSession({ stdin, stdout, env: { TERM: 'xterm-256color' }, isTTY: true });
+    sess.enter();
+    await sess.withSpinner({ breadcrumb: 'Test', message: 'Working' }, async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    sess.exit();
+  `;
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    cwd: process.cwd(),
+    timeout: 5000,
+    encoding: 'utf8',
+  });
+  assert.equal(r.status, 0, r.stderr || r.stdout);
+});
