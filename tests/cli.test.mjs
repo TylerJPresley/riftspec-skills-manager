@@ -1127,3 +1127,101 @@ test('cli: full-screen TUI Manage Skills Rollback & Remove use safe defaultYes=f
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('cli: first-run invalid HTTP URL / apiKeyEnv displays actionable error cleanly without crashing, preserves inactive config on switch, and Update Skills honors Esc from staged view', async () => {
+  const base = makeTempDir();
+  const srv = await startLoopbackServer((req, res) => {
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'saved-http-model' }] }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  try {
+    const home = path.join(base, 'home');
+    const fakeBin = path.join(base, 'bin');
+    makeFakeExecutable(fakeBin, 'claude', 'process.stdout.write("VERDICT: PASS\\n");');
+
+    // 1. First-run with scheme-less URL (localhost:11434) must NOT crash; displays error and proceeds to Main Menu
+    const mBadUrl = createRawTtyIo({ RSM_HOME: home, PATH: fakeBin });
+    const pBadUrl = runCli([], mBadUrl.io);
+    let pos = await mBadUrl.waitFor('Local API server');
+    mBadUrl.io.stdin.write('\r'); // pick Local API server
+    pos = await mBadUrl.waitFor('Server base URL', pos);
+    mBadUrl.io.stdin.write('localhost:11434\r'); // invalid scheme-less URL
+    pos = await mBadUrl.waitFor('INVALID_RUNNER', pos);
+    mBadUrl.io.stdin.write('\r'); // dismiss error view
+    pos = await mBadUrl.waitFor('Add Skills', pos); // proceeded to Main Menu!
+    mBadUrl.io.stdin.write('q');
+    assert.equal(await pBadUrl, 0);
+    assert.equal(loadConfig(home), null);
+
+    // 2. First-run with secret-like apiKeyEnv (sk-1234) must NOT crash; displays SECRET_IN_CONFIG and proceeds to Main Menu
+    const mBadKey = createRawTtyIo({ RSM_HOME: home, PATH: fakeBin });
+    const pBadKey = runCli([], mBadKey.io);
+    pos = await mBadKey.waitFor('Local API server');
+    mBadKey.io.stdin.write('\r');
+    pos = await mBadKey.waitFor('Server base URL', pos);
+    mBadKey.io.stdin.write(`${srv.url}\r`);
+    pos = await mBadKey.waitFor('saved-http-model', pos);
+    mBadKey.io.stdin.write('\r');
+    pos = await mBadKey.waitFor('API key env var', pos);
+    mBadKey.io.stdin.write('sk-1234\r'); // invalid raw secret
+    pos = await mBadKey.waitFor('SECRET_IN_CONFIG', pos);
+    mBadKey.io.stdin.write('\r');
+    pos = await mBadKey.waitFor('Add Skills', pos);
+    mBadKey.io.stdin.write('q');
+    assert.equal(await pBadKey, 0);
+    assert.equal(loadConfig(home), null);
+
+    // 3. Configure HTTP then switch to CLI: inactive http section must be preserved in rsm-config.json
+    const mSwitch = createRawTtyIo({ RSM_HOME: home, PATH: fakeBin });
+    const pSwitch = runCli([], mSwitch.io);
+    pos = await mSwitch.waitFor('Local API server');
+    mSwitch.io.stdin.write('\r');
+    pos = await mSwitch.waitFor('Server base URL', pos);
+    mSwitch.io.stdin.write(`${srv.url}\r`);
+    pos = await mSwitch.waitFor('saved-http-model', pos);
+    mSwitch.io.stdin.write('\r');
+    pos = await mSwitch.waitFor('API key env var', pos);
+    mSwitch.io.stdin.write('\r');
+    pos = await mSwitch.waitFor('Saved Local API runner', pos);
+    mSwitch.io.stdin.write('\r');
+    pos = await mSwitch.waitFor('Add Skills', pos);
+    mSwitch.io.stdin.write('4'); // Configure Model -> switch to claude
+    pos = await mSwitch.waitFor('Local API server', pos);
+    mSwitch.io.stdin.write('\x1b[B\r');
+    pos = await mSwitch.waitFor('Saved CLI runner', pos);
+    mSwitch.io.stdin.write('\r');
+    pos = await mSwitch.waitFor('Add Skills', pos);
+    mSwitch.io.stdin.write('q');
+    assert.equal(await pSwitch, 0);
+
+    const cfgAfterSwitch = loadConfig(home);
+    assert.equal(cfgAfterSwitch.mode, 'cli');
+    assert.equal(cfgAfterSwitch.cli.harness, 'claude');
+    assert.equal(cfgAfterSwitch.http.baseUrl, srv.url);
+    assert.equal(cfgAfterSwitch.http.model, 'saved-http-model');
+
+    // 4. Staged view Esc/q cleanly backs out without prompting to vet
+    const pkg = makeSkillPackage(base, 'esc-pkg', { name: 'esc-skill' });
+    const mEsc = createRawTtyIo({ RSM_HOME: home, PATH: fakeBin });
+    const pEsc = runCli([], mEsc.io);
+    pos = await mEsc.waitFor('Add Skills');
+    mEsc.io.stdin.write('1'); // Add Skills
+    pos = await mEsc.waitFor('Git URL or local path', pos);
+    mEsc.io.stdin.write(`${pkg}\r`);
+    pos = await mEsc.waitFor('Staged esc-skill', pos);
+    mEsc.io.stdin.write('q'); // back out from staged view
+    pos = await mEsc.waitFor('Add Skills', pos);
+    assert.equal(mEsc.getStdout().includes('Run blind model vetting now?'), false);
+    mEsc.io.stdin.write('q');
+    assert.equal(await pEsc, 0);
+  } finally {
+    await srv.close();
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

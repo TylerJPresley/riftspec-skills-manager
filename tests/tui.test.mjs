@@ -698,3 +698,66 @@ test('tui: Node subprocess with spinner and session teardown exits cleanly with 
   });
   assert.equal(r.status, 0, r.stderr || r.stdout);
 });
+
+test('tui: line-fallback rejects pending select, input, and withSpinner with TuiInterruptError on SIGINT (130) and SIGTERM (143)', async () => {
+  // 1. SIGTERM during line-fallback select -> rejects with exitCode 143 (NOT null)
+  const fb1 = makeFallbackTty(null);
+  const sig1 = new EventEmitter();
+  const sess1 = createTuiSession({
+    stdin: fb1.stdin,
+    stdout: fb1.stdout,
+    env: { TERM: 'dumb' },
+    isTTY: true,
+    signalTarget: sig1,
+  });
+  assert.equal(sess1.mode, 'line-fallback');
+  sess1.enter();
+  const pSel = sess1.select({
+    breadcrumb: 'Main Menu',
+    items: [{ id: 'add', label: 'Add Skills' }],
+  });
+  sig1.emit('SIGTERM');
+  await assert.rejects(
+    pSel,
+    (err) => err instanceof TuiInterruptError && err.signal === 'SIGTERM' && err.exitCode === 143
+  );
+  sess1.exit();
+
+  // 2. SIGINT during line-fallback input -> rejects with exitCode 130 (NOT null)
+  const fb2 = makeFallbackTty(null);
+  const sig2 = new EventEmitter();
+  const sess2 = createTuiSession({
+    stdin: fb2.stdin,
+    stdout: fb2.stdout,
+    env: { TERM: 'dumb' },
+    isTTY: true,
+    signalTarget: sig2,
+  });
+  sess2.enter();
+  const pIn = sess2.input({ prompt: 'Source:' });
+  sig2.emit('SIGINT');
+  await assert.rejects(
+    pIn,
+    (err) => err instanceof TuiInterruptError && err.signal === 'SIGINT' && err.exitCode === 130
+  );
+  sess2.exit();
+
+  // 3. SIGTERM during line-fallback withSpinner -> rejects with exitCode 143
+  const fb3 = makeFallbackTty(null);
+  const sig3 = new EventEmitter();
+  const sess3 = createTuiSession({
+    stdin: fb3.stdin,
+    stdout: fb3.stdout,
+    env: { TERM: 'dumb' },
+    isTTY: true,
+    signalTarget: sig3,
+  });
+  sess3.enter();
+  const pSpin = sess3.withSpinner({ message: 'Checking...' }, () => new Promise(() => {}));
+  sig3.emit('SIGTERM');
+  await assert.rejects(
+    pSpin,
+    (err) => err instanceof TuiInterruptError && err.signal === 'SIGTERM' && err.exitCode === 143
+  );
+  sess3.exit();
+});

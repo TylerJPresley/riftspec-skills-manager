@@ -393,176 +393,196 @@ function listSkillsWithBackups(home) {
 
 async function interactiveConfigureRunner(home, tui, env) {
   const current = loadConfig(home);
-  const details = [];
-  if (current) {
-    const iso =
-      current.mode === 'http'
-        ? 'toolless-http'
-        : CLI_ADAPTERS[current.cli?.harness]?.isolationLevel ?? 'unknown';
-    const badge = formatIsolationBadge(iso);
-    if (current.mode === 'cli') {
-      details.push(
-        `Current runner: ${current.cli?.harness}${current.cli?.model ? ` (${current.cli.model})` : ' (default)'} ${badge}`
-      );
+  const flowBreadcrumb = current ? 'Configure Model' : 'First-Run Setup';
+  try {
+    const details = [];
+    if (current) {
+      const iso =
+        current.mode === 'http'
+          ? 'toolless-http'
+          : CLI_ADAPTERS[current.cli?.harness]?.isolationLevel ?? 'unknown';
+      const badge = formatIsolationBadge(iso);
+      if (current.mode === 'cli') {
+        details.push(
+          `Current runner: ${current.cli?.harness}${current.cli?.model ? ` (${current.cli.model})` : ' (default)'} ${badge}`
+        );
+      } else {
+        details.push(
+          `Current runner: Local API (${current.http?.baseUrl} · ${current.http?.model}) ${badge}`
+        );
+      }
     } else {
-      details.push(
-        `Current runner: Local API (${current.http?.baseUrl} · ${current.http?.model}) ${badge}`
-      );
+      details.push('First-run setup: no vetting runner configured yet.');
     }
-  } else {
-    details.push('First-run setup: no vetting runner configured yet.');
-  }
 
-  const detected = await tui.withSpinner(
-    { breadcrumb: current ? 'Configure Model' : 'First-Run Setup', message: 'Detecting local vetting runners...' },
-    () => detectRunners({ pathEnv: env.PATH, env })
-  );
-  const availableCli = detected.filter((r) => r.mode === 'cli' && r.available);
-  if (availableCli.length === 0) {
-    details.push('No supported CLI harnesses detected on $PATH.');
-  }
-
-  const items = [
-    {
-      id: '__http__',
-      label: 'Local API server (Ollama / vLLM / LM Studio)',
-      badge: formatIsolationBadge('toolless-http'),
-    },
-    ...availableCli.map((r) => ({
-      id: r.id,
-      label: r.id,
-      badge: formatIsolationBadge(r.isolationLevel),
-    })),
-  ];
-
-  const choice = await tui.select({
-    breadcrumb: current ? 'Configure Model' : 'First-Run Setup',
-    subtitle: 'Choose a vetting runner (strictly non-executing runners preferred):',
-    details,
-    items,
-    allowBack: true,
-    backLabel: current ? 'Back' : 'Skip',
-  });
-  if (choice === null) return Boolean(current);
-
-  if (choice === '__http__') {
-    const rawUrl = await tui.input({
-      breadcrumb: 'Configure Model › Local API',
-      subtitle: 'Configure local OpenAI-compatible HTTP server [safest · no tools]',
-      prompt: 'Server base URL:',
-      defaultValue: current?.http?.baseUrl || '',
-      placeholder: 'http://127.0.0.1:11434',
-      allowEmpty: false,
-    });
-    if (rawUrl === null || !rawUrl.trim()) return Boolean(current);
-    const baseUrl = rawUrl.trim();
-
-    const probe = await tui.withSpinner(
-      { breadcrumb: 'Configure Model › Local API', message: `Probing ${baseUrl}/v1/models...` },
-      () => detectRunners({ pathEnv: '', httpBaseUrl: baseUrl, env })
+    const detected = await tui.withSpinner(
+      { breadcrumb: flowBreadcrumb, message: 'Detecting local vetting runners...' },
+      () => detectRunners({ pathEnv: env.PATH, env })
     );
-    const httpProbe = probe.find((r) => r.id === 'http');
-    const probedModels =
-      httpProbe?.available && Array.isArray(httpProbe.models) ? httpProbe.models : [];
+    const availableCli = detected.filter((r) => r.mode === 'cli' && r.available);
+    if (availableCli.length === 0) {
+      details.push('No supported CLI harnesses detected on $PATH.');
+    }
 
-    let selectedModel = null;
-    if (probedModels.length > 0) {
-      const modelPick = await tui.select({
+    const items = [
+      {
+        id: '__http__',
+        label: 'Local API server (Ollama / vLLM / LM Studio)',
+        badge: formatIsolationBadge('toolless-http'),
+      },
+      ...availableCli.map((r) => ({
+        id: r.id,
+        label: r.id,
+        badge: formatIsolationBadge(r.isolationLevel),
+      })),
+    ];
+
+    const choice = await tui.select({
+      breadcrumb: flowBreadcrumb,
+      subtitle: 'Choose a vetting runner (strictly non-executing runners preferred):',
+      details,
+      items,
+      allowBack: true,
+      backLabel: current ? 'Back' : 'Skip',
+    });
+    if (choice === null) return Boolean(current);
+
+    if (choice === '__http__') {
+      const rawUrl = await tui.input({
         breadcrumb: 'Configure Model › Local API',
-        subtitle: `Select a model from ${baseUrl}:`,
-        items: [
-          ...probedModels.map((m) => ({ id: m, label: m })),
-          { id: '__custom__', label: 'Enter custom model name...' },
-        ],
-        allowBack: true,
-        backLabel: 'Cancel',
+        subtitle: 'Configure local OpenAI-compatible HTTP server [safest · no tools]',
+        prompt: 'Server base URL:',
+        defaultValue: current?.http?.baseUrl || '',
+        placeholder: 'http://127.0.0.1:11434',
+        allowEmpty: false,
       });
-      if (modelPick === null) return Boolean(current);
-      if (modelPick === '__custom__') {
+      if (rawUrl === null || !rawUrl.trim()) return Boolean(current);
+      const baseUrl = rawUrl.trim();
+
+      const probe = await tui.withSpinner(
+        { breadcrumb: 'Configure Model › Local API', message: `Probing ${baseUrl}/v1/models...` },
+        () => detectRunners({ pathEnv: '', httpBaseUrl: baseUrl, env })
+      );
+      const httpProbe = probe.find((r) => r.id === 'http');
+      const probedModels =
+        httpProbe?.available && Array.isArray(httpProbe.models) ? httpProbe.models : [];
+
+      let selectedModel = null;
+      if (probedModels.length > 0) {
+        const modelPick = await tui.select({
+          breadcrumb: 'Configure Model › Local API',
+          subtitle: `Select a model from ${baseUrl}:`,
+          items: [
+            ...probedModels.map((m) => ({ id: m, label: m })),
+            { id: '__custom__', label: 'Enter custom model name...' },
+          ],
+          allowBack: true,
+          backLabel: 'Cancel',
+        });
+        if (modelPick === null) return Boolean(current);
+        if (modelPick === '__custom__') {
+          const customModel = await tui.input({
+            breadcrumb: 'Configure Model › Local API',
+            prompt: 'Model name:',
+            allowEmpty: false,
+          });
+          if (customModel === null || !customModel.trim()) return Boolean(current);
+          selectedModel = customModel.trim();
+        } else {
+          selectedModel = modelPick;
+        }
+      } else {
+        const probeNote =
+          httpProbe && !httpProbe.available
+            ? `Could not list models (${httpProbe.error || 'unreachable'}); enter a model name manually.`
+            : 'No models returned by /v1/models; enter a model name manually.';
         const customModel = await tui.input({
           breadcrumb: 'Configure Model › Local API',
+          details: [probeNote],
           prompt: 'Model name:',
+          defaultValue: current?.http?.model || '',
           allowEmpty: false,
         });
         if (customModel === null || !customModel.trim()) return Boolean(current);
         selectedModel = customModel.trim();
-      } else {
-        selectedModel = modelPick;
       }
-    } else {
-      const probeNote =
-        httpProbe && !httpProbe.available
-          ? `Could not list models (${httpProbe.error || 'unreachable'}); enter a model name manually.`
-          : 'No models returned by /v1/models; enter a model name manually.';
-      const customModel = await tui.input({
+
+      const apiKeyEnv = await tui.input({
         breadcrumb: 'Configure Model › Local API',
-        details: [probeNote],
-        prompt: 'Model name:',
-        defaultValue: current?.http?.model || '',
-        allowEmpty: false,
+        prompt: 'API key env var (optional):',
+        defaultValue: current?.http?.apiKeyEnv || '',
+        placeholder: 'Leave blank for none',
+        allowEmpty: true,
       });
-      if (customModel === null || !customModel.trim()) return Boolean(current);
-      selectedModel = customModel.trim();
+      if (apiKeyEnv === null) return Boolean(current);
+
+      const saved = saveConfig(home, {
+        mode: 'http',
+        timeoutMs: current?.timeoutMs ?? 120_000,
+        cli: current?.cli ?? { harness: null, model: null, customArgs: null },
+        http: {
+          baseUrl,
+          model: selectedModel,
+          apiKeyEnv: apiKeyEnv.trim() || null,
+        },
+      });
+      await tui.view({
+        breadcrumb: 'Configure Model',
+        subtitle: 'Configuration saved',
+        lines: [
+          `Saved Local API runner ${formatIsolationBadge('toolless-http')}: ${saved.http.baseUrl} (${saved.http.model})`,
+        ],
+      });
+      return true;
     }
 
-    const apiKeyEnv = await tui.input({
-      breadcrumb: 'Configure Model › Local API',
-      prompt: 'API key env var (optional):',
-      defaultValue: current?.http?.apiKeyEnv || '',
-      placeholder: 'Leave blank for none',
-      allowEmpty: true,
-    });
-    if (apiKeyEnv === null) return Boolean(current);
+    const chosen = availableCli.find((r) => r.id === choice);
+    if (!chosen) return Boolean(current);
 
     const saved = saveConfig(home, {
-      mode: 'http',
+      mode: 'cli',
       timeoutMs: current?.timeoutMs ?? 120_000,
-      http: {
-        baseUrl,
-        model: selectedModel,
-        apiKeyEnv: apiKeyEnv.trim() || null,
+      cli: {
+        harness: chosen.id,
+        model: null,
+        customArgs: current?.cli?.harness === chosen.id ? current.cli.customArgs ?? null : null,
       },
+      http: current?.http ?? { baseUrl: null, model: null, apiKeyEnv: null },
     });
+    const lines = [];
+    if (chosen.isolationLevel === 'cli-best-effort') {
+      lines.push(getBestEffortWarning(chosen.id));
+    }
+    lines.push(
+      `Saved CLI runner ${formatIsolationBadge(chosen.isolationLevel)}: ${saved.cli.harness} (default model)`
+    );
     await tui.view({
       breadcrumb: 'Configure Model',
       subtitle: 'Configuration saved',
-      lines: [
-        `Saved Local API runner ${formatIsolationBadge('toolless-http')}: ${saved.http.baseUrl} (${saved.http.model})`,
-      ],
+      lines,
     });
     return true;
+  } catch (err) {
+    if (err instanceof TuiInterruptError) throw err;
+    const code = err instanceof RsmError ? err.code : 'INTERNAL_ERROR';
+    await tui.view({
+      breadcrumb: `${flowBreadcrumb} › Error`,
+      subtitle: 'Configuration failed',
+      lines: [`Error [${code}]: ${sanitizeTerminalText(err?.message || String(err))}`],
+    });
+    return Boolean(current);
   }
-
-  const chosen = availableCli.find((r) => r.id === choice);
-  if (!chosen) return Boolean(current);
-
-  const saved = saveConfig(home, {
-    mode: 'cli',
-    timeoutMs: current?.timeoutMs ?? 120_000,
-    cli: {
-      harness: chosen.id,
-      model: null,
-      customArgs: current?.cli?.harness === chosen.id ? current.cli.customArgs ?? null : null,
-    },
-  });
-  const lines = [];
-  if (chosen.isolationLevel === 'cli-best-effort') {
-    lines.push(getBestEffortWarning(chosen.id));
-  }
-  lines.push(
-    `Saved CLI runner ${formatIsolationBadge(chosen.isolationLevel)}: ${saved.cli.harness} (default model)`
-  );
-  await tui.view({
-    breadcrumb: 'Configure Model',
-    subtitle: 'Configuration saved',
-    lines,
-  });
-  return true;
 }
 
-async function interactiveStageVetAndApprove(home, source, { subpath = null }, tui, env) {
+async function interactiveStageVetAndApprove(
+  home,
+  source,
+  { subpath = null, flowLabel = 'Add Skills' },
+  tui,
+  env
+) {
   let staged = await tui.withSpinner(
-    { breadcrumb: 'Add Skills', message: `Staging ${sanitizeTerminalText(source)}...` },
+    { breadcrumb: flowLabel, message: `Staging ${sanitizeTerminalText(source)}...` },
     () =>
       stageSource(home, {
         source,
@@ -573,7 +593,7 @@ async function interactiveStageVetAndApprove(home, source, { subpath = null }, t
 
   if (staged.status === 'multiple') {
     const pickedSubpath = await tui.select({
-      breadcrumb: 'Add Skills › Choose Package',
+      breadcrumb: `${flowLabel} › Choose Package`,
       subtitle: 'Multiple skill packages discovered:',
       items: staged.packages.map((p) => ({
         id: p.subpath,
@@ -586,7 +606,7 @@ async function interactiveStageVetAndApprove(home, source, { subpath = null }, t
     });
     if (pickedSubpath === null) return;
     staged = await tui.withSpinner(
-      { breadcrumb: 'Add Skills', message: `Staging ${sanitizeTerminalText(pickedSubpath)}...` },
+      { breadcrumb: flowLabel, message: `Staging ${sanitizeTerminalText(pickedSubpath)}...` },
       () =>
         stageSource(home, {
           source,
@@ -596,14 +616,15 @@ async function interactiveStageVetAndApprove(home, source, { subpath = null }, t
     );
   }
 
-  await tui.view({
-    breadcrumb: 'Add Skills › Staged',
+  const proceedToVet = await tui.view({
+    breadcrumb: `${flowLabel} › Staged`,
     subtitle: `Staged ${staged.name}`,
     lines: formatStagedHuman(staged).split('\n'),
   });
+  if (!proceedToVet) return;
 
   const wantVet = await tui.confirm({
-    breadcrumb: 'Add Skills › Vet',
+    breadcrumb: `${flowLabel} › Vet`,
     subtitle: `Staged ${staged.name} (${staged.digest})`,
     details: [
       `Static scan: BLOCK=${staged.staticScan.blockCount}, WARN=${staged.staticScan.warnCount}`,
@@ -614,14 +635,14 @@ async function interactiveStageVetAndApprove(home, source, { subpath = null }, t
   });
   if (!wantVet) {
     await tui.view({
-      breadcrumb: 'Add Skills',
+      breadcrumb: flowLabel,
       lines: [`Skipped vetting. Run "rsm vet ${staged.name}" before applying.`],
     });
     return;
   }
 
   const audit = await tui.withSpinner(
-    { breadcrumb: 'Add Skills › Vet', message: `Running blind model vet for ${staged.name}...` },
+    { breadcrumb: `${flowLabel} › Vet`, message: `Running blind model vet for ${staged.name}...` },
     () => vetStandalone(home, staged.name, { env, pathEnv: env.PATH })
   );
 
@@ -631,7 +652,7 @@ async function interactiveStageVetAndApprove(home, source, { subpath = null }, t
   auditDetails.push(`Digest: ${staged.digest}`);
 
   const approve = await tui.confirm({
-    breadcrumb: 'Add Skills › Approve',
+    breadcrumb: `${flowLabel} › Approve`,
     subtitle: `Review ${staged.name}`,
     details: auditDetails,
     message: `Apply ${staged.name} at ${staged.digest}?`,
@@ -639,7 +660,7 @@ async function interactiveStageVetAndApprove(home, source, { subpath = null }, t
   });
   if (!approve) {
     await tui.view({
-      breadcrumb: 'Add Skills',
+      breadcrumb: flowLabel,
       lines: ['Apply cancelled.'],
     });
     return;
@@ -650,14 +671,14 @@ async function interactiveStageVetAndApprove(home, source, { subpath = null }, t
   const isBlocked = audit.verdict === 'BLOCK' || staged.staticScan.blockCount > 0;
   if (isBlocked) {
     const overrideInput = await tui.input({
-      breadcrumb: 'Add Skills › BLOCK Override',
+      breadcrumb: `${flowLabel} › BLOCK Override`,
       subtitle: 'Audit verdict is BLOCK. Explicit override reason is required.',
       prompt: 'Override reason (blank or Esc cancels):',
       allowEmpty: true,
     });
     if (overrideInput === null || !overrideInput.trim()) {
       await tui.view({
-        breadcrumb: 'Add Skills',
+        breadcrumb: flowLabel,
         lines: ['BLOCK override cancelled; skill was not applied.'],
       });
       return;
@@ -672,7 +693,7 @@ async function interactiveStageVetAndApprove(home, source, { subpath = null }, t
     reason,
   });
   await tui.view({
-    breadcrumb: 'Add Skills',
+    breadcrumb: flowLabel,
     subtitle: 'Skill applied',
     lines: [
       `Applied ${applied.name} at ${applied.commit}` +
@@ -1045,7 +1066,16 @@ async function runInteractiveMenu(home, { stdin, stdout, env, cwd, isTTY }) {
   tui.enter();
   try {
     if (!loadConfig(home)) {
-      await interactiveConfigureRunner(home, tui, env);
+      try {
+        await interactiveConfigureRunner(home, tui, env);
+      } catch (err) {
+        if (err instanceof TuiInterruptError) throw err;
+        const code = err instanceof RsmError ? err.code : 'INTERNAL_ERROR';
+        await tui.view({
+          breadcrumb: 'First-Run Setup › Error',
+          lines: [`Error [${code}]: ${sanitizeTerminalText(err?.message || String(err))}`],
+        });
+      }
     }
 
     while (true) {
@@ -1109,7 +1139,7 @@ async function runInteractiveMenu(home, { stdin, stdout, env, cwd, isTTY }) {
           await interactiveStageVetAndApprove(
             home,
             entry.source,
-            { subpath: entry.subpath },
+            { subpath: entry.subpath, flowLabel: 'Update Skills' },
             tui,
             env
           );

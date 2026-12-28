@@ -258,19 +258,24 @@ export function createTuiSession({
     activeAbort = null;
   }
 
-  function closeReadline() {
-    if (rl) {
-      try {
-        rl.close();
-      } catch {
-        // Ignore close errors
-      }
-      rl = null;
-    }
+  function closeReadline(abortError = null) {
     lineClosed = true;
     while (lineWaiters.length > 0) {
       const w = lineWaiters.shift();
-      w.resolve(null);
+      if (abortError) {
+        w.reject(abortError);
+      } else {
+        w.resolve(null);
+      }
+    }
+    if (rl) {
+      const prevRl = rl;
+      rl = null;
+      try {
+        prevRl.close();
+      } catch {
+        // Ignore close errors
+      }
     }
   }
 
@@ -318,11 +323,12 @@ export function createTuiSession({
   }
 
   function handleSignal(signal, exitCode) {
+    const interruptErr = new TuiInterruptError(signal, exitCode);
     const abort = activeAbort;
     activeAbort = null;
-    exit();
+    exit(interruptErr);
     if (abort) {
-      abort(new TuiInterruptError(signal, exitCode));
+      abort(interruptErr);
     }
   }
 
@@ -365,10 +371,10 @@ export function createTuiSession({
     }
   }
 
-  function exit() {
+  function exit(abortError = null) {
     clearSpinnerTimer();
     detachWidgetListeners();
-    closeReadline();
+    closeReadline(abortError);
 
     if (sigintHandler) {
       removeSignal('SIGINT', sigintHandler);
@@ -699,7 +705,14 @@ export function createTuiSession({
           render();
           return;
         }
-        if (!key?.ctrl && !key?.meta && typeof str === 'string' && str >= '1' && str <= '9') {
+        if (
+          !key?.ctrl &&
+          !key?.meta &&
+          typeof str === 'string' &&
+          str.length === 1 &&
+          str >= '1' &&
+          str <= '9'
+        ) {
           const idx = Number(str) - 1;
           if (idx < items.length && !items[idx].disabled) {
             finish(resolve, items[idx].id);
@@ -984,7 +997,25 @@ export function createTuiSession({
     const cleanMsg = sanitizeTerminalText(message);
     if (!fullScreen) {
       stdout.write(`${cleanMsg}\n`);
-      return await asyncFn();
+      let rejectInterrupt;
+      const interruptPromise = new Promise((_, reject) => {
+        rejectInterrupt = reject;
+      });
+      activeAbort = (err) => rejectInterrupt(err);
+      let fnPromise;
+      try {
+        fnPromise = Promise.resolve(asyncFn());
+      } catch (err) {
+        fnPromise = Promise.reject(err);
+      }
+      try {
+        return await Promise.race([fnPromise, interruptPromise]);
+      } catch (err) {
+        fnPromise.catch(() => {});
+        throw err;
+      } finally {
+        activeAbort = null;
+      }
     }
 
     ensureKeypressReady();
