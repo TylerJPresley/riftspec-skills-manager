@@ -1278,8 +1278,10 @@ test('vetter: hermetic pi isolation flags, timeoutMs=0 (no wall-clock kill with 
 });
 
 test('vetter: adaptive split-on-overflow starts full-skill, bisects on HTTP 413 and empty CLI stdout, learns working ceiling, aggregates fail-closed, and stops at floor', async () => {
-  // 1. isContextOverflowError detection
+  // 1. isContextOverflowError detection (HTTP 413, HTTP 400 context window/size, CLI stderr, empty stdout)
   assert.equal(isContextOverflowError(new RsmError('RUNNER_FAILED', 'HTTP runner returned status 413', 1, { status: 413 })), true);
+  assert.equal(isContextOverflowError(new RsmError('RUNNER_FAILED', 'HTTP runner returned status 400: payload ~800000 tokens exceeds context window 200000', 1, { status: 400 })), true);
+  assert.equal(isContextOverflowError(new RsmError('RUNNER_FAILED', "CLI runner 'pi' exited with status 1: request (300000 tokens) exceeds the available context size (65536)", 1)), true);
   assert.equal(isContextOverflowError(new RsmError('RUNNER_FAILED', 'maximum context length exceeded', 1)), true);
   assert.equal(isContextOverflowError(new RsmError('INVALID_VERDICT', 'Empty runner output; missing top-level VERDICT line', 1)), true);
   assert.equal(isContextOverflowError(new RsmError('RUNNER_FAILED', 'CLI runner exited with status 1: boom', 1)), false);
@@ -1565,6 +1567,66 @@ test('vetter: resolveRunnerContextBytes discovers pi models.json and HTTP /v1/mo
     assert.ok(ratioRes.chunkCount >= 5);
     // 1 initial overflow + chunkCount succeeding calls (jumped straight to working size in 1 step!)
     assert.equal(progressCalls, ratioRes.chunkCount + 1);
+
+    // 4. HTTP 400 ("exceeds context window") AND CLI non-zero stderr ("exceeds the available context size") trigger adaptive splitting
+    const http400Srv = await startLoopbackServer((req, res) => {
+      if (req.url !== '/v1/chat/completions') {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        const bytes = Buffer.byteLength(body.messages[1].content, 'utf8');
+        if (bytes > 12_000) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'payload ~800000 tokens exceeds context window 200000' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ choices: [{ message: { content: 'VERDICT: PASS\n- Clean 400 split\n' } }] }));
+      });
+    });
+    try {
+      let http400Progress = 0;
+      const res400 = await vetStandalone(home, 'ratio-jump', {
+        runner: `http:${http400Srv.url}#no-meta`,
+        minSplitBytes: 2048,
+        onProgress: () => {
+          http400Progress += 1;
+        },
+      });
+      assert.equal(res400.verdict, 'PASS');
+      assert.ok(res400.chunkCount >= 5);
+      assert.equal(http400Progress, res400.chunkCount + 1);
+    } finally {
+      await http400Srv.close();
+    }
+
+    const fakeBin400 = path.join(base, 'bin-ctx-size');
+    makeFakeExecutable(
+      fakeBin400,
+      'pi',
+      [
+        'const fs = require("node:fs");',
+        'const inp = fs.readFileSync(0, "utf8");',
+        'if (Buffer.byteLength(inp, "utf8") > 12000) {',
+        '  process.stderr.write("request (800000 tokens) exceeds the available context size (200000 tokens)\\n");',
+        '  process.exit(1);',
+        '}',
+        'process.stdout.write("VERDICT: PASS\\n- Clean CLI ctx-size split\\n");',
+      ].join('\n')
+    );
+    const resCliSize = await vetStandalone(home, 'ratio-jump', {
+      runner: 'cli:pi',
+      pathEnv: fakeBin400,
+      env: { PATH: fakeBin400 },
+      minSplitBytes: 2048,
+    });
+    assert.equal(resCliSize.verdict, 'PASS');
+    assert.ok(resCliSize.chunkCount >= 5);
   } finally {
     await httpSrv.close();
     fs.rmSync(base, { recursive: true, force: true });

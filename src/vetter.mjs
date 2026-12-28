@@ -26,7 +26,7 @@ const ENV_VAR_NAME_RE = /^[A-Z_][A-Z0-9_]*$/;
 const STANDALONE_VERDICT_RE =
   /^(?:#{1,6}[ \t]+)?(?:\*{2}|__|`)?VERDICT(?:\*{2}|__|`)?:(?:\*{2}|__|`)?[ \t]*(?:\*{2}|__|`)?(PASS|WARN|BLOCK)(?:\*{2}|__|`)?[ \t]*$/;
 const CONTEXT_OVERFLOW_RE =
-  /\b413\b|payload[_\s-]*too[_\s-]*large|request\s+entity\s+too\s+large|context[_\s-]*length|maximum\s+context|too\s+many\s+tokens/i;
+  /\b413\b|payload[_\s-]*too[_\s-]*large|request\s+entity\s+too\s+large|context[_\s-]*(?:length|window|size)|maximum\s+context|exceeds\s+(?:the\s+)?(?:available\s+)?context|too\s+many\s+tokens/i;
 
 export const ISOLATION_RANK = Object.freeze({
   'toolless-http': 1,
@@ -818,9 +818,9 @@ function computeOverflowNextLimit(err, bucketBytes, splitFloor) {
   let payloadTokens = null;
   let limitTokens = null;
 
-  // Pattern 1: "~792179 tokens ... window 262143" / "300000 tokens exceeds maximum context length 128000"
+  // Pattern 1: "~792179 tokens ... window 262143" / "300000 tokens exceeds maximum context length 128000" / "exceeds the available context size (200000)"
   const m1 =
-    /~?(\d[\d,]*)\s*tokens?[\s\S]{0,120}?(?:context[_\s-]*(?:window|length)|window|limit|max(?:imum)?(?:\s+context(?:\s+length)?)?)\s*(?:of|is|:)?\s*(\d[\d,]*)/i.exec(
+    /~?(\d[\d,]*)\s*tokens?[\s\S]{0,120}?(?:context[_\s-]*(?:window|length|size)|window|limit|max(?:imum)?(?:\s+context(?:\s+length)?)?)\s*(?:of|is|:|\()?\s*(\d[\d,]*)/i.exec(
       msg
     );
   if (m1) {
@@ -835,7 +835,7 @@ function computeOverflowNextLimit(err, bucketBytes, splitFloor) {
   // Pattern 2: "maximum context length is 128000 ... resulted in 300000 tokens"
   if (!payloadTokens) {
     const m2 =
-      /(?:maximum\s+context(?:\s+length)?|context[_\s-]*(?:window|length)|window)\s*(?:is|of|:)?\s*(\d[\d,]*)[\s\S]{0,120}?~?(\d[\d,]*)\s*tokens?/i.exec(
+      /(?:maximum\s+context(?:\s+length)?|context[_\s-]*(?:window|length|size)|window)\s*(?:is|of|:|\()?\s*(\d[\d,]*)[\s\S]{0,120}?~?(\d[\d,]*)\s*tokens?/i.exec(
         msg
       );
     if (m2) {

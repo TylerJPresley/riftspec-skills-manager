@@ -176,11 +176,19 @@ function getUsageText() {
 function parseOptionalTimeoutMs(raw) {
   if (raw === undefined || raw === null) return null;
   if (!/^\d+$/.test(String(raw))) {
-    throw new RsmError('INVALID_USAGE', `Invalid --timeout-ms value: ${raw} (must be positive integer)`, 2);
+    throw new RsmError(
+      'INVALID_USAGE',
+      `Invalid --timeout-ms value: ${raw} (must be non-negative integer; 0 for unlimited)`,
+      2
+    );
   }
   const num = Number.parseInt(String(raw), 10);
-  if (!Number.isInteger(num) || num <= 0) {
-    throw new RsmError('INVALID_USAGE', `Invalid --timeout-ms value: ${raw} (must be positive integer)`, 2);
+  if (!Number.isInteger(num) || num < 0) {
+    throw new RsmError(
+      'INVALID_USAGE',
+      `Invalid --timeout-ms value: ${raw} (must be non-negative integer; 0 for unlimited)`,
+      2
+    );
   }
   return num;
 }

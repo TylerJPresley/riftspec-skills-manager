@@ -199,15 +199,24 @@ test('cli: headless workflow covers all 11 subcommands, strict --json, multi-ski
     assert.equal(cfgDetect.code, 0);
     assert.ok(cfgDetect.parsed.data.runners.some((r) => r.id === 'http' && r.available === true));
 
-    // Incomplete config mutations exit 2
+    // Incomplete / invalid config mutations exit 2
     assert.equal((await runJson(['config', '--mode', 'http', '--base-url', srv.url])).code, 2);
     assert.equal((await runJson(['config', '--mode', 'cli'])).code, 2);
     assert.equal((await runJson(['config', '--mode', 'invalid'])).code, 2);
     assert.equal((await runJson(['config', '--timeout-ms', '0'])).code, 2);
+    assert.equal((await runJson(['config', '--timeout-ms', '-1'])).code, 2);
+    assert.equal((await runJson(['config', '--timeout-ms', 'abc'])).code, 2);
 
     const cfgSave = await runJson(['config', '--mode', 'http', '--base-url', srv.url, '--model', 'auditor-1']);
     assert.equal(cfgSave.code, 0);
     assert.equal(cfgSave.parsed.data.config.mode, 'http');
+
+    // --timeout-ms 0 succeeds on configured runner and persists timeoutMs: 0 (unlimited)
+    const cfgUnlimited = await runJson(['config', '--timeout-ms', '0']);
+    assert.equal(cfgUnlimited.code, 0);
+    assert.equal(cfgUnlimited.parsed.data.config.timeoutMs, 0);
+    assert.equal(loadConfig(home).timeoutMs, 0);
+    assert.equal((await runJson(['config', '--timeout-ms', '-5'])).code, 2);
 
     // 2. Multi-skill non-TTY stage & add return exit 2 with package list
     const mono = path.join(base, 'mono');
