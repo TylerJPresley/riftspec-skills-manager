@@ -21,7 +21,7 @@ Installs, verifies, dry-runs, and uninstalls the workstation `~/.local/bin/rsm` 
 
 #### 3. Seams
 
-1. Distribution to a coding agent, offers: the installed companion global skill (`SKILL.md` with clear frontmatter triggers) instructing agents never to use `npx skills add`, `curl|sh`, or direct writes to `~/.agents/skills/`, mandating the `stage` -> blind `vet` (`--print-brief` + fresh read-only subagent + `--record`, or standalone `vet`) -> Owner summary -> STOP for approval -> `rsm apply <name> --commit <digest>` workflow, and documenting read-only installed-skill auditing (`rsm audit <name>` and `rsm audit --all`, including `--print-brief` and `--record <audit.md>`).
+1. Distribution to a coding agent, offers: the installed companion global skill (`SKILL.md` with clear frontmatter triggers) instructing agents never to use `npx skills add`, `curl|sh`, or direct writes to `~/.agents/skills/`, mandating the `stage` -> blind `vet` (`--print-brief` + fresh read-only subagent + `--record`, or standalone `vet`) -> Owner summary -> STOP for approval -> `rsm apply <name> --commit <digest>` workflow, documenting read-only installed-skill auditing (`rsm audit <name>` and `rsm audit --all`, including `--print-brief` and `--record <audit.md>`), and listing strictly owner-directed digest approval (`rsm approve <name> [--reason "<note>"] [--clear]`) with an explicit prohibition against agent auto-approval.
 2. Distribution to the workstation environment, needs: read access to repository `bin/rsm.mjs` and `skills/riftspec-skills-manager/`, and read/write/chmod/unlink access to `<binDir>/rsm` and `<home>/skills/riftspec-skills-manager/`.
 
 #### 4. Rules
@@ -34,6 +34,7 @@ Installs, verifies, dry-runs, and uninstalls the workstation `~/.local/bin/rsm` 
 6. Given the bundled companion global skill `skills/riftspec-skills-manager/SKILL.md` is inspected, when a coding agent loads it, then it explicitly forbids running `npx skills add`, `curl|sh`, `wget|sh`, or directly writing into `~/.agents/skills/`, and prescribes the exact `rsm stage` -> blind `vet` (`--print-brief` / fresh read-only subagent / `--record`, or `rsm vet`) -> present Owner summary (source, digest, static risk signals, trigger collisions, diff, blind verdict) -> STOP and wait for explicit Owner approval -> `rsm apply <name> --commit <digest>` sequence.
 7. Given `<binDir>` is not currently present in `$PATH` during a live install, when Distribution completes installation, then Distribution prints a single-line hint telling the operator to add `<binDir>` to `PATH`.
 8. Given the bundled companion global skill `skills/riftspec-skills-manager/SKILL.md` is inspected, when a coding agent needs to inspect already-installed skills, then the companion skill documents `rsm audit <name>` and `rsm audit --all` (plus agent-initiated `--print-brief` and `--record <audit.md>` for single-skill blind review) for read-only blind model auditing without mutating active skills and without any `--static-only` flag.
+9. Given the bundled companion global skill `skills/riftspec-skills-manager/SKILL.md` is inspected, when a coding agent consults routine lifecycle commands, then the companion skill documents `rsm approve <name> [--reason "<note>"] [--clear]` as a strictly owner-directed command for recording or clearing digest-bound approval on an audited tracked skill and explicitly forbids coding agents from auto-approving any skill without an explicit Owner request.
 
 #### 5. Inside
 
@@ -48,6 +49,7 @@ Installs, verifies, dry-runs, and uninstalls the workstation `~/.local/bin/rsm` 
 3. `--uninstall` refuses to delete a `<binDir>/rsm` file that lacks the Riftspec Skills Manager launcher marker, preventing accidental removal of an unrelated user binary (Layer 1, vision-6.4).
 4. Isolated `--home` / `RSM_HOME` runs never read or write outside the specified temporary home and bin directories (Layer 1, vision-6.5).
 5. The installed launcher shim is executable (`0o755`) and handles arguments containing spaces cleanly (`"$@"`) (Layer 1, vision-6.6).
+6. The companion global skill explicitly prohibits coding agents from running `rsm approve` without an explicit Owner request (Layer 1, vision-6.4).
 
 #### 7. Construction
 
