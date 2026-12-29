@@ -853,20 +853,33 @@ test('lockstore: approveSkill binds/clears digest-bound approval, refuses untrac
     assert.equal(lockAfterClear.skills.approvable.approvedReason, null);
     assert.equal(listSkills(home).tracked[0].approved, false);
 
-    // 6. 1-byte modification on disk -> SKILL_DRIFT refusal (exit 1) with zero lockfile mutation
+    // 6. 1-byte modification on disk -> SKILL_DRIFT refusal (exit 1) on BOTH approve AND clear, and listSkills expires approved to false
+    approveSkill(home, 'approvable', { reason: 'pre-drift approval' });
+    assert.equal(listSkills(home).tracked[0].approved, true);
     const notePath = path.join(home, 'skills', 'approvable', 'note.txt');
     const lockBeforeDrift = fs.readFileSync(lockPath, 'utf8');
     fs.writeFileSync(notePath, 'version 1!\n');
+    assert.equal(listSkills(home).tracked[0].approved, false, '1-byte drift must auto-expire listSkills().approved');
     assert.throws(
       () => approveSkill(home, 'approvable'),
       (err) => err instanceof RsmError && err.code === 'SKILL_DRIFT' && err.exitCode === 1
     );
+    assert.throws(
+      () => approveSkill(home, 'approvable', { clear: true }),
+      (err) => err instanceof RsmError && err.code === 'SKILL_DRIFT' && err.exitCode === 1
+    );
     assert.equal(fs.readFileSync(lockPath, 'utf8'), lockBeforeDrift);
 
-    // 7. Missing active directory -> SKILL_MISSING refusal (exit 1) with zero lockfile mutation
+    // 7. Missing active directory -> SKILL_MISSING refusal (exit 1) on BOTH approve AND clear, and listSkills expires approved to false
     fs.rmSync(path.join(home, 'skills', 'approvable'), { recursive: true, force: true });
+    assert.equal(listSkills(home).tracked[0].present, false);
+    assert.equal(listSkills(home).tracked[0].approved, false, 'MISSING skill must auto-expire listSkills().approved');
     assert.throws(
       () => approveSkill(home, 'approvable'),
+      (err) => err instanceof RsmError && err.code === 'SKILL_MISSING' && err.exitCode === 1
+    );
+    assert.throws(
+      () => approveSkill(home, 'approvable', { clear: true }),
       (err) => err instanceof RsmError && err.code === 'SKILL_MISSING' && err.exitCode === 1
     );
     assert.equal(fs.readFileSync(lockPath, 'utf8'), lockBeforeDrift);

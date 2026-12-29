@@ -275,10 +275,19 @@ export function listSkills(home) {
     .sort(comparePosix)
     .map((name) => {
       const entry = canonicalizeLockEntry(lock.skills[name]);
+      const present = installedSet.has(name);
+      let approved = false;
+      if (present && isSkillApprovedForDigest(entry, entry.commit)) {
+        try {
+          approved = verifySkills(home, name).ok;
+        } catch {
+          approved = false;
+        }
+      }
       return {
         ...entry,
-        approved: isSkillApprovedForDigest(entry, entry.commit),
-        present: installedSet.has(name),
+        approved,
+        present,
       };
     });
 
@@ -965,6 +974,22 @@ export function approveSkill(home, name, { reason = null, clear = false } = {}) 
     );
   }
 
+  const v = verifySkills(home, name).results[0];
+  if (v.status === 'MISSING') {
+    throw new RsmError(
+      'SKILL_MISSING',
+      `Skill '${name}' is MISSING on disk and cannot be approved`,
+      1
+    );
+  }
+  if (v.status !== 'OK') {
+    throw new RsmError(
+      'SKILL_DRIFT',
+      `Skill '${name}' has DRIFT on disk and cannot be approved`,
+      1
+    );
+  }
+
   const entry = canonicalizeLockEntry(lock.skills[name]);
   const previousApprovedDigest = entry.approvedDigest ?? null;
 
@@ -984,22 +1009,6 @@ export function approveSkill(home, name, { reason = null, clear = false } = {}) 
       approvedAt: null,
       reason: null,
     };
-  }
-
-  const v = verifySkills(home, name).results[0];
-  if (v.status === 'MISSING') {
-    throw new RsmError(
-      'SKILL_MISSING',
-      `Skill '${name}' is MISSING on disk and cannot be approved`,
-      1
-    );
-  }
-  if (v.status !== 'OK') {
-    throw new RsmError(
-      'SKILL_DRIFT',
-      `Skill '${name}' has DRIFT on disk and cannot be approved`,
-      1
-    );
   }
 
   const approvedAt = new Date().toISOString();

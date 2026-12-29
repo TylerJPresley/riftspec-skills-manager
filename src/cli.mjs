@@ -1096,8 +1096,23 @@ function buildSkillAuditDetailLines(item, extraWarnings = []) {
 async function toggleSkillApprovalInteractive(
   home,
   tui,
-  { skill, verdict, tracked, verified, approved, breadcrumb }
+  { skill, verdict, error = null, tracked, verified, approved, breadcrumb }
 ) {
+  if (verdict === 'ERROR' || Boolean(error)) {
+    await tui.view({
+      breadcrumb: `${breadcrumb} › Approve`,
+      subtitle: `Cannot approve ${skill}`,
+      lines: [
+        {
+          text: `Skill '${skill}' cannot be approved while its audit status is ERROR.`,
+          tone: 'red',
+        },
+      ],
+      footerHint: 'Enter/Esc/q Back',
+    });
+    return { changed: false };
+  }
+
   if (!tracked) {
     await tui.view({
       breadcrumb: `${breadcrumb} › Approve`,
@@ -1106,21 +1121,6 @@ async function toggleSkillApprovalInteractive(
         {
           text: `Skill '${skill}' is unmanaged. Adopt it first before recording digest-bound approval.`,
           tone: 'yellow',
-        },
-      ],
-      footerHint: 'Enter/Esc/q Back',
-    });
-    return { changed: false };
-  }
-
-  if (verdict === 'ERROR') {
-    await tui.view({
-      breadcrumb: `${breadcrumb} › Approve`,
-      subtitle: `Cannot approve ${skill}`,
-      lines: [
-        {
-          text: `Skill '${skill}' cannot be approved while its audit status is ERROR.`,
-          tone: 'red',
         },
       ],
       footerHint: 'Enter/Esc/q Back',
@@ -1235,6 +1235,7 @@ async function showSkillReportDetailsInteractive(
       await toggleSkillApprovalInteractive(home, tui, {
         skill: currentItem.skill,
         verdict: currentItem.verdict,
+        error: currentItem.error ?? null,
         tracked: currentItem.tracked,
         verified: currentItem.verified,
         approved: currentItem.approved,
@@ -1319,10 +1320,13 @@ async function runInteractiveBatchAudit(
           const errCode = err instanceof RsmError ? err.code : 'INTERNAL_ERROR';
           const errMessage = sanitizeTerminalText(err?.message || String(err));
           const errHint = /timed out/i.test(errMessage) ? 'timeout' : errCode;
+          const lockForErr = readLock(home);
           results.push({
             skill: target,
             verdict: 'ERROR',
             mode: 'standalone',
+            tracked: Object.prototype.hasOwnProperty.call(lockForErr.skills, target),
+            verified: false,
             auditFile: null,
             lockUpdated: false,
             lockUpdateReason: null,
@@ -1444,6 +1448,7 @@ async function showAuditResultsInteractive(
       await toggleSkillApprovalInteractive(home, tui, {
         skill: item.skill,
         verdict: item.verdict,
+        error: item.error ?? null,
         tracked: item.tracked,
         verified: item.verified,
         approved: item.approved,
@@ -2229,23 +2234,11 @@ export async function runCli(argv = [], io = {}) {
     switch (command) {
       case 'list': {
         const res = listSkills(home);
-        const verifiedApproved = new Map();
-        for (const s of res.tracked) {
-          if (s.approved && s.present) {
-            try {
-              verifiedApproved.set(s.name, verifySkills(home, s.name).ok);
-            } catch {
-              verifiedApproved.set(s.name, false);
-            }
-          } else {
-            verifiedApproved.set(s.name, false);
-          }
-        }
         const lines = [
           `Tracked skills (${res.tracked.length}):`,
           ...(res.tracked.length > 0
             ? res.tracked.map((s) => {
-                const tag = verifiedApproved.get(s.name) ? 'APPROVED' : s.auditVerdict;
+                const tag = s.approved ? 'APPROVED' : s.auditVerdict;
                 return `  - ${s.name}  [${tag}]  ${s.commit}  (${s.sourceType}${s.present ? '' : ', MISSING'})`;
               })
             : ['  (none)']),

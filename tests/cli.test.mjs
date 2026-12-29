@@ -2163,17 +2163,66 @@ test('cli: headless rsm approve <name> [--reason] [--clear] [--json] validates u
     assert.equal(await runCli(['list'], mListCleared.io), 0);
     assert.match(mListCleared.getStdout(), /warn-skill\s+\[WARN\]/);
 
-    // 1-byte drift on disk -> rsm approve fails with SKILL_DRIFT exit 1
-    fs.appendFileSync(path.join(home, 'skills', 'warn-skill', 'SKILL.md'), 'extra\n');
+    // 1-byte drift on disk -> rsm approve (and --clear) fail with SKILL_DRIFT exit 1; rsm list (--json & human) and TERM=dumb Manage List expire approval!
+    assert.equal((await runJson(['approve', 'warn-skill', '--reason', 'Before drift'])).code, 0);
+    assert.equal((await runJson(['list'])).parsed.data.tracked[0].approved, true);
+    fs.appendFileSync(path.join(home, 'skills', 'warn-skill', 'SKILL.md'), 'X');
+
     const rDrift = await runJson(['approve', 'warn-skill']);
     assert.equal(rDrift.code, 1);
     assert.equal(rDrift.parsed.error.code, 'SKILL_DRIFT');
 
-    // Deleted directory -> rsm approve fails with SKILL_MISSING exit 1
+    const rDriftClear = await runJson(['approve', 'warn-skill', '--clear']);
+    assert.equal(rDriftClear.code, 1);
+    assert.equal(rDriftClear.parsed.error.code, 'SKILL_DRIFT');
+
+    const rListDriftJson = await runJson(['list']);
+    assert.equal(rListDriftJson.code, 0);
+    assert.equal(rListDriftJson.parsed.data.tracked[0].approved, false);
+
+    const mListDriftHuman = createMockIo({ isTTY: false, env });
+    assert.equal(await runCli(['list'], mListDriftHuman.io), 0);
+    assert.match(mListDriftHuman.getStdout(), /warn-skill\s+\[WARN\]/);
+    assert.equal(mListDriftHuman.getStdout().includes('[APPROVED]'), false);
+
+    // TERM=dumb line-fallback Manage Skills › List must NOT show [APPROVED] on drifted skill
+    const { saveConfig } = await import('../src/vetter.mjs');
+    saveConfig(home, {
+      mode: 'http',
+      http: { baseUrl: 'http://127.0.0.1:11434', model: 'demo', apiKeyEnv: null },
+    });
+    const mDumbDrift = createMockIo({
+      input: ['3', '1', '0', '0', ''].join('\n'),
+      isTTY: true,
+      env: { RSM_HOME: home, CI: '', TERM: 'dumb' },
+    });
+    assert.equal(await runCli([], mDumbDrift.io), 0);
+    assert.match(mDumbDrift.getStdout(), /warn-skill\[WARN\]/);
+    assert.equal(mDumbDrift.getStdout().includes('warn-skill[APPROVED]'), false);
+
+    // Deleted directory -> rsm approve (and --clear) fail with SKILL_MISSING exit 1; rsm list --json & TERM=dumb expire approval!
     fs.rmSync(path.join(home, 'skills', 'warn-skill'), { recursive: true, force: true });
     const rMissing = await runJson(['approve', 'warn-skill']);
     assert.equal(rMissing.code, 1);
     assert.equal(rMissing.parsed.error.code, 'SKILL_MISSING');
+
+    const rMissingClear = await runJson(['approve', 'warn-skill', '--clear']);
+    assert.equal(rMissingClear.code, 1);
+    assert.equal(rMissingClear.parsed.error.code, 'SKILL_MISSING');
+
+    const rListMissingJson = await runJson(['list']);
+    assert.equal(rListMissingJson.code, 0);
+    assert.equal(rListMissingJson.parsed.data.tracked[0].present, false);
+    assert.equal(rListMissingJson.parsed.data.tracked[0].approved, false);
+
+    const mDumbMissing = createMockIo({
+      input: ['3', '1', '0', '0', ''].join('\n'),
+      isTTY: true,
+      env: { RSM_HOME: home, CI: '', TERM: 'dumb' },
+    });
+    assert.equal(await runCli([], mDumbMissing.io), 0);
+    assert.match(mDumbMissing.getStdout(), /warn-skill\[WARN\]/);
+    assert.equal(mDumbMissing.getStdout().includes('warn-skill[APPROVED]'), false);
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }
@@ -2430,6 +2479,71 @@ test('cli: full-screen Manage Skills › List supports `a` toggle (incl. BLOCK c
     m.io.stdin.write('\r');
     pos = await m.waitFor('Tracked (3) · Unmanaged (1)', pos);
 
+    m.io.stdin.write('q');
+    pos = await m.waitFor('Manage Skills', pos);
+    m.io.stdin.write('q');
+    pos = await m.waitFor('Add Skills', pos);
+    m.io.stdin.write('q');
+    assert.equal(await p, 0);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('cli: pressing `a` on an ERROR row in Audit Summary displays the ERROR notice (not unmanaged)', async () => {
+  const base = makeTempDir('rsm-tui-error-approve-');
+  try {
+    const home = path.join(base, 'home');
+    const fakeBin = path.join(base, 'bin');
+    makeFakeExecutable(
+      fakeBin,
+      'pi',
+      [
+        'const fs = require("node:fs");',
+        'const inp = fs.readFileSync(0, "utf8");',
+        'if (inp.includes("Skill: err-tracked")) {',
+        '  process.stdout.write("malformed output without verdict\\n");',
+        '} else {',
+        '  process.stdout.write("VERDICT: PASS\\n- Clean.\\n");',
+        '}',
+      ].join('\n')
+    );
+
+    const { saveConfig } = await import('../src/vetter.mjs');
+    saveConfig(home, { mode: 'cli', cli: { harness: 'pi', model: null } });
+
+    const envHeadless = { RSM_HOME: home, PATH: fakeBin, CI: '1' };
+    const pkg = makeSkillPackage(base, 'pkg-err', { name: 'err-tracked' });
+    const mStg = createMockIo({ isTTY: false, env: envHeadless });
+    assert.equal(await runCli(['stage', pkg, '--json'], mStg.io), 0);
+    const dig = JSON.parse(mStg.getStdout()).data.digest;
+    const draft = path.join(base, 'pass.md');
+    fs.writeFileSync(draft, 'VERDICT: PASS\n- init\n');
+    assert.equal(await runCli(['vet', 'err-tracked', '--record', draft, '--json'], createMockIo({ isTTY: false, env: envHeadless }).io), 0);
+    assert.equal(await runCli(['apply', 'err-tracked', '--commit', dig, '--json'], createMockIo({ isTTY: false, env: envHeadless }).io), 0);
+
+    const m = createRawTtyIo({ RSM_HOME: home, PATH: fakeBin }, { columns: 92, rows: 20 });
+    const p = runCli([], m.io);
+    let pos = await m.waitFor('Add Skills');
+    m.io.stdin.write('3'); // Manage Skills
+    pos = await m.waitFor('Audit installed skills', pos);
+    m.io.stdin.write('3'); // Audit installed skills
+    pos = await m.waitFor('Force re-audit all', pos);
+    m.io.stdin.write('3'); // Force re-audit all -> err-tracked errors
+    pos = await m.waitFor('Summary: 1 skill · 0 BLOCK · 0 WARN · 0 PASS · 1 ERROR', pos, 5000);
+
+    // Row 0 is Retry row; move down to row 1 (err-tracked [ERROR]) and press 'a'
+    const beforeErrApprove = m.getStdout().length;
+    m.io.stdin.write('\x1b[Ba');
+    pos = await m.waitFor('Cannot approve err-tracked', beforeErrApprove);
+    const errNotice = m.getStdout().slice(beforeErrApprove);
+    assert.ok(errNotice.includes('audit status is ERROR'), `expected ERROR notice, got:\n${errNotice}`);
+    assert.equal(errNotice.includes('is unmanaged'), false, 'must NOT claim errored skill is unmanaged');
+
+    m.io.stdin.write('\r');
+    pos = await m.waitFor('Summary: 1 skill · 0 BLOCK · 0 WARN · 0 PASS · 1 ERROR', pos);
+    m.io.stdin.write('q');
+    pos = await m.waitFor('Force re-audit all', pos);
     m.io.stdin.write('q');
     pos = await m.waitFor('Manage Skills', pos);
     m.io.stdin.write('q');
