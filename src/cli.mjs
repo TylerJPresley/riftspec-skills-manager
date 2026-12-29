@@ -21,6 +21,7 @@ import {
   loadConfig,
   printBrief,
   printInstalledBrief,
+  readAudit,
   recordAudit,
   recordInstalledAudit,
   saveConfig,
@@ -29,7 +30,9 @@ import {
 import {
   adoptSkills,
   applySkill,
+  approveSkill,
   getInstalledSkillsMetadata,
+  isSkillApprovedForDigest,
   listBackups,
   listSkills,
   readLock,
@@ -55,6 +58,7 @@ const BOOLEAN_FLAGS = Object.freeze({
   '--no-vet': 'noVet',
   '--print-brief': 'printBrief',
   '--allow-block': 'allowBlock',
+  '--clear': 'clear',
   '--all': 'all',
   '--force': 'force',
   '--detect': 'detect',
@@ -161,6 +165,7 @@ function getUsageText() {
     '  rsm audit [name... | --all]          Read-only blind security audit of installed skills (--force skips cache)',
     '  rsm add <source>                     Stage + vet and print exact rsm apply command (never auto-applies)',
     '  rsm apply <name> --commit <digest>   Install audited skill into active skills directory',
+    '  rsm approve <name> [--clear]         Approve (or clear) digest-bound review on a tracked skill',
     '  rsm list                             List tracked and unmanaged skills',
     '  rsm verify [name]                    Verify per-file SHA-256 integrity against lockfile',
     '  rsm adopt [name... | --all]          Adopt unmanaged skills without modifying files',
@@ -871,22 +876,80 @@ const AUDIT_SORT_RANK = Object.freeze({
   BLOCK: 0,
   ERROR: 1,
   WARN: 2,
+  APPROVED: 3,
+  PASS: 4,
+});
+
+const MANAGE_LIST_SORT_RANK = Object.freeze({
+  BLOCK: 0,
+  WARN: 1,
+  APPROVED: 2,
   PASS: 3,
+  ADOPTED: 4,
 });
 
 function verdictTone(verdict) {
   if (verdict === 'BLOCK' || verdict === 'ERROR') return 'red';
   if (verdict === 'WARN') return 'yellow';
-  if (verdict === 'PASS') return 'green';
+  if (verdict === 'PASS' || verdict === 'APPROVED') return 'green';
   return 'dim';
 }
 
-function verdictTag(verdict) {
-  if (verdict === 'BLOCK') return '[BLOCK]';
-  if (verdict === 'ERROR') return '[ERROR]';
-  if (verdict === 'WARN') return '[WARN] ';
-  if (verdict === 'PASS') return '[PASS] ';
-  return `[${sanitizeTerminalText(String(verdict || 'UNKNOWN'))}]`;
+function verdictTag(verdict, minWidth = 7) {
+  const clean = sanitizeTerminalText(String(verdict || 'UNKNOWN'));
+  const raw = `[${clean}]`;
+  return raw.padEnd(minWidth);
+}
+
+function getAuditDisplayStatus(item) {
+  if (item.verdict === 'ERROR' || Boolean(item.error)) return 'ERROR';
+  if (item.approved === true) return 'APPROVED';
+  return item.verdict;
+}
+
+function enrichAuditResultApproval(home, item, lock = null) {
+  if (!item || item.verdict === 'ERROR' || Boolean(item.error)) {
+    return {
+      ...item,
+      approved: false,
+      approvedAt: null,
+      approvedReason: null,
+    };
+  }
+  const activeLock = lock ?? readLock(home);
+  const lockEntry = activeLock.skills?.[item.skill] ?? null;
+  const approved = Boolean(
+    item.tracked &&
+      item.verified &&
+      lockEntry &&
+      isSkillApprovedForDigest(lockEntry, item.digest)
+  );
+  return {
+    ...item,
+    approved,
+    approvedAt: approved ? (lockEntry.approvedAt ?? null) : null,
+    approvedReason: approved ? (lockEntry.approvedReason ?? null) : null,
+  };
+}
+
+function summarizeAuditDisplay(results) {
+  let block = 0;
+  let warn = 0;
+  let approved = 0;
+  let pass = 0;
+  let errors = 0;
+  let cached = 0;
+  for (const r of results) {
+    if (r.cached === true) cached += 1;
+    const status = getAuditDisplayStatus(r);
+    if (status === 'ERROR') errors += 1;
+    else if (status === 'APPROVED') approved += 1;
+    else if (status === 'BLOCK') block += 1;
+    else if (status === 'WARN') warn += 1;
+    else if (status === 'PASS') pass += 1;
+    else errors += 1;
+  }
+  return { total: results.length, block, warn, approved, pass, errors, cached };
 }
 
 function buildSkillAuditDetailLines(item, extraWarnings = []) {
@@ -896,6 +959,19 @@ function buildSkillAuditDetailLines(item, extraWarnings = []) {
   }
   lines.push({ text: `Skill:   ${item.skill}`, tone: 'bold' });
   lines.push({ text: `Verdict: ${item.verdict}`, tone: verdictTone(item.verdict) });
+  if (item.approved === true) {
+    const shortDig = item.digest ? ` (digest ${formatShortCommit(item.digest)})` : '';
+    lines.push({
+      text: `Approval: APPROVED for this version${shortDig}`,
+      tone: 'green',
+    });
+    if (item.approvedAt) {
+      lines.push({ text: `Approved: ${item.approvedAt}`, tone: 'dim' });
+    }
+    if (item.approvedReason) {
+      lines.push({ text: `Reason:   ${item.approvedReason}`, tone: 'dim' });
+    }
+  }
   if (item.mode) {
     lines.push(`Mode:    ${item.mode}${item.cached ? ' (cached)' : ''}`);
   }
@@ -907,11 +983,21 @@ function buildSkillAuditDetailLines(item, extraWarnings = []) {
     const verifySuffix = item.verifyStatus ? ` (${item.verifyStatus})` : '';
     lines.push(`Status:  ${trackedLabel}${verifySuffix}`);
   }
+  if (item.source) {
+    const srcTypeSuffix = item.sourceType ? ` (${item.sourceType})` : '';
+    lines.push(`Source:  ${item.source}${srcTypeSuffix}`);
+  }
+  if (item.installedAt) {
+    lines.push(`Installed: ${item.installedAt}`);
+  }
   if (item.digest) {
     lines.push(`Digest:  ${item.digest}`);
   }
   if (item.auditFile) {
     lines.push(`Audit:   ${item.auditFile}`);
+  }
+  if (item.overrideReason) {
+    lines.push(`Override: ${item.overrideReason}`);
   }
   if (item.lockUpdated === true) {
     lines.push({ text: 'Lock:    updated', tone: 'green' });
@@ -950,6 +1036,16 @@ function buildSkillAuditDetailLines(item, extraWarnings = []) {
       lines.push(rl);
     }
     lines.push('');
+  } else if (item.staticScan === null) {
+    lines.push({
+      text: 'No saved audit report for this digest yet. Run "Audit installed skills" to generate one.',
+      tone: 'dim',
+    });
+    return lines;
+  }
+
+  if (item.staticScan === null || item.staticScan === undefined) {
+    return lines;
   }
 
   const allFindings = Array.isArray(item.staticScan?.findings) ? item.staticScan.findings : [];
@@ -995,6 +1091,161 @@ function buildSkillAuditDetailLines(item, extraWarnings = []) {
   }
 
   return lines;
+}
+
+async function toggleSkillApprovalInteractive(
+  home,
+  tui,
+  { skill, verdict, tracked, verified, approved, breadcrumb }
+) {
+  if (!tracked) {
+    await tui.view({
+      breadcrumb: `${breadcrumb} › Approve`,
+      subtitle: `Cannot approve ${skill}`,
+      lines: [
+        {
+          text: `Skill '${skill}' is unmanaged. Adopt it first before recording digest-bound approval.`,
+          tone: 'yellow',
+        },
+      ],
+      footerHint: 'Enter/Esc/q Back',
+    });
+    return { changed: false };
+  }
+
+  if (verdict === 'ERROR') {
+    await tui.view({
+      breadcrumb: `${breadcrumb} › Approve`,
+      subtitle: `Cannot approve ${skill}`,
+      lines: [
+        {
+          text: `Skill '${skill}' cannot be approved while its audit status is ERROR.`,
+          tone: 'red',
+        },
+      ],
+      footerHint: 'Enter/Esc/q Back',
+    });
+    return { changed: false };
+  }
+
+  if (approved === true) {
+    try {
+      approveSkill(home, skill, { clear: true });
+      return { changed: true, approved: false };
+    } catch (err) {
+      if (err instanceof TuiInterruptError) throw err;
+      await tui.view({
+        breadcrumb: `${breadcrumb} › Approve`,
+        subtitle: `Could not clear approval for ${skill}`,
+        lines: [{ text: sanitizeTerminalText(err?.message || String(err)), tone: 'red' }],
+        footerHint: 'Enter/Esc/q Back',
+      });
+      return { changed: false };
+    }
+  }
+
+  // Approving: verify live integrity first so DRIFT/MISSING never prompts or gets approved
+  let verifyStatus = verified ? 'OK' : 'DRIFT';
+  try {
+    const v = verifySkills(home, skill).results[0];
+    verifyStatus = v.status;
+  } catch (err) {
+    if (err instanceof TuiInterruptError) throw err;
+    await tui.view({
+      breadcrumb: `${breadcrumb} › Approve`,
+      subtitle: `Cannot approve ${skill}`,
+      lines: [{ text: sanitizeTerminalText(err?.message || String(err)), tone: 'red' }],
+      footerHint: 'Enter/Esc/q Back',
+    });
+    return { changed: false };
+  }
+
+  if (verifyStatus !== 'OK') {
+    await tui.view({
+      breadcrumb: `${breadcrumb} › Approve`,
+      subtitle: `Cannot approve ${skill}`,
+      lines: [
+        {
+          text: `Skill '${skill}' failed integrity verification (${verifyStatus}) and cannot be approved until verified OK.`,
+          tone: 'red',
+        },
+      ],
+      footerHint: 'Enter/Esc/q Back',
+    });
+    return { changed: false };
+  }
+
+  if (verdict === 'BLOCK') {
+    const confirmed = await tui.confirm({
+      breadcrumb: `${breadcrumb} › Approve BLOCK`,
+      subtitle: `Confirm approval for ${skill}`,
+      details: [
+        'Underlying audit verdict is BLOCK. Approval is bound strictly to this verified digest and expires automatically on update, rollback, or file drift.',
+      ],
+      message: `Approve '${skill}' despite BLOCK verdict?`,
+      defaultYes: false,
+    });
+    if (!confirmed) return { changed: false };
+  }
+
+  try {
+    approveSkill(home, skill, { clear: false });
+    return { changed: true, approved: true };
+  } catch (err) {
+    if (err instanceof TuiInterruptError) throw err;
+    await tui.view({
+      breadcrumb: `${breadcrumb} › Approve`,
+      subtitle: `Cannot approve ${skill}`,
+      lines: [{ text: sanitizeTerminalText(err?.message || String(err)), tone: 'red' }],
+      footerHint: 'Enter/Esc/q Back',
+    });
+    return { changed: false };
+  }
+}
+
+async function showSkillReportDetailsInteractive(
+  home,
+  tui,
+  item,
+  { breadcrumb, title, extraWarnings = [] }
+) {
+  let currentItem = enrichAuditResultApproval(home, item);
+  let offset = 0;
+
+  while (true) {
+    const canApprove = Boolean(
+      currentItem.tracked &&
+        currentItem.verified &&
+        currentItem.verdict !== 'ERROR' &&
+        !currentItem.error
+    );
+    const viewRes = await tui.view({
+      breadcrumb,
+      subtitle: title,
+      lines: buildSkillAuditDetailLines(currentItem, extraWarnings),
+      initialOffset: offset,
+      actionKeys: canApprove ? ['a'] : [],
+      footerHint: canApprove
+        ? '↑/↓/PgUp/PgDn Scroll  ·  a Approve/Clear  ·  Esc/q Back'
+        : '↑/↓/PgUp/PgDn Scroll  ·  Enter/Esc/q Back',
+    });
+
+    if (viewRes && typeof viewRes === 'object' && viewRes.__tuiAction && viewRes.key === 'a') {
+      offset = viewRes.offset ?? 0;
+      await toggleSkillApprovalInteractive(home, tui, {
+        skill: currentItem.skill,
+        verdict: currentItem.verdict,
+        tracked: currentItem.tracked,
+        verified: currentItem.verified,
+        approved: currentItem.approved,
+        breadcrumb,
+      });
+      currentItem = enrichAuditResultApproval(home, currentItem);
+      continue;
+    }
+
+    return currentItem;
+  }
 }
 
 async function runInteractiveBatchAudit(
@@ -1096,6 +1347,7 @@ async function runInteractiveBatchAudit(
 }
 
 async function showAuditResultsInteractive(
+  home,
   tui,
   results,
   summary,
@@ -1115,17 +1367,21 @@ async function showAuditResultsInteractive(
   let selectedIndex = 0;
 
   while (true) {
-    const curSummary = summarizeAuditResults(currentResults);
+    const lock = readLock(home);
+    currentResults = currentResults.map((r) => enrichAuditResultApproval(home, r, lock));
+
+    const curSummary = summarizeAuditDisplay(currentResults);
     const sorted = [...currentResults].sort((a, b) => {
-      const ra = AUDIT_SORT_RANK[a.verdict] ?? 99;
-      const rb = AUDIT_SORT_RANK[b.verdict] ?? 99;
+      const ra = AUDIT_SORT_RANK[getAuditDisplayStatus(a)] ?? 99;
+      const rb = AUDIT_SORT_RANK[getAuditDisplayStatus(b)] ?? 99;
       if (ra !== rb) return ra - rb;
       return a.skill < b.skill ? -1 : a.skill > b.skill ? 1 : 0;
     });
 
     const skillWord = curSummary.total === 1 ? 'skill' : 'skills';
+    const approvedSeg = curSummary.approved > 0 ? ` · ${curSummary.approved} APPROVED` : '';
     const summarySubtitle =
-      `Summary: ${curSummary.total} ${skillWord} · ${curSummary.block} BLOCK · ${curSummary.warn} WARN · ${curSummary.pass} PASS` +
+      `Summary: ${curSummary.total} ${skillWord} · ${curSummary.block} BLOCK · ${curSummary.warn} WARN${approvedSeg} · ${curSummary.pass} PASS` +
       (curSummary.errors > 0 ? ` · ${curSummary.errors} ERROR` : '') +
       (curSummary.cached > 0 ? ` · ${curSummary.cached} cached` : '');
 
@@ -1133,9 +1389,11 @@ async function showAuditResultsInteractive(
     const maxNameLen = Math.max(0, ...sorted.map((item) => sanitizeTerminalText(item.skill).length));
     const maxHighW = Math.max(1, ...nonErr.map((r) => String(r.staticHighCount ?? 0).length));
     const maxWarnW = Math.max(1, ...nonErr.map((r) => String(r.staticWarnCount ?? 0).length));
+    const tagMinWidth = curSummary.approved > 0 ? 10 : 7;
 
     const skillItems = sorted.map((item) => {
       const isErr = item.verdict === 'ERROR' || Boolean(item.error);
+      const displayStatus = getAuditDisplayStatus(item);
       const collCount = Array.isArray(item.triggerCollisions) ? item.triggerCollisions.length : 0;
       const cleanSkill = sanitizeTerminalText(item.skill);
       const cachedTag = item.cached ? '  (cached)' : '';
@@ -1144,8 +1402,8 @@ async function showAuditResultsInteractive(
         : `HIGH=${String(item.staticHighCount ?? 0).padEnd(maxHighW)}  WARN=${String(item.staticWarnCount ?? 0).padEnd(maxWarnW)}  coll=${collCount}${cachedTag}`;
       return {
         id: item.skill,
-        tag: verdictTag(item.verdict),
-        tagTone: verdictTone(item.verdict),
+        tag: verdictTag(displayStatus, tagMinWidth),
+        tagTone: verdictTone(displayStatus),
         label: cleanSkill.padEnd(maxNameLen),
         stats,
       };
@@ -1165,7 +1423,7 @@ async function showAuditResultsInteractive(
 
     selectedIndex = Math.max(0, Math.min(items.length - 1, selectedIndex));
 
-    const pickedSkill = await tui.select({
+    const picked = await tui.select({
       breadcrumb,
       subtitle: summarySubtitle,
       details: currentWarnings,
@@ -1173,11 +1431,28 @@ async function showAuditResultsInteractive(
       initialIndex: selectedIndex,
       allowBack: true,
       backLabel: 'Back',
-      footerHint: '↑/↓ Move  ·  Enter Inspect Skill  ·  Esc/q Back',
+      actionKeys: ['a'],
+      footerHint: '↑/↓ Move  ·  Enter Inspect  ·  a Approve/Clear  ·  Esc/q Back',
     });
-    if (pickedSkill === null) return;
+    if (picked === null) return;
 
-    if (pickedSkill === '__retry_errors__' && hasRetryRow) {
+    if (picked && typeof picked === 'object' && picked.__tuiAction && picked.key === 'a') {
+      selectedIndex = picked.index ?? selectedIndex;
+      if (picked.id === '__retry_errors__') continue;
+      const item = sorted.find((r) => r.skill === picked.id);
+      if (!item) continue;
+      await toggleSkillApprovalInteractive(home, tui, {
+        skill: item.skill,
+        verdict: item.verdict,
+        tracked: item.tracked,
+        verified: item.verified,
+        approved: item.approved,
+        breadcrumb,
+      });
+      continue;
+    }
+
+    if (picked === '__retry_errors__' && hasRetryRow) {
       const erroredNames = sorted
         .filter((r) => r.verdict === 'ERROR' || Boolean(r.error))
         .map((r) => r.skill);
@@ -1198,15 +1473,13 @@ async function showAuditResultsInteractive(
       continue;
     }
 
-    const itemIdx = items.findIndex((it) => it.id === pickedSkill);
+    const itemIdx = items.findIndex((it) => it.id === picked);
     if (itemIdx !== -1) selectedIndex = itemIdx;
-    const item = sorted.find((r) => r.skill === pickedSkill);
+    const item = sorted.find((r) => r.skill === picked);
     if (!item) continue;
-    await tui.view({
+    await showSkillReportDetailsInteractive(home, tui, item, {
       breadcrumb: `${breadcrumb} › ${item.skill}`,
-      subtitle: `${title} — ${item.skill}`,
-      lines: buildSkillAuditDetailLines(item),
-      footerHint: '↑/↓/PgUp/PgDn Scroll  ·  Enter/Esc/q Back to Summary',
+      title: `${title} — ${item.skill}`,
     });
   }
 }
@@ -1275,11 +1548,10 @@ async function interactiveAuditMenu(home, tui, env) {
         };
         const summary = summarizeAuditResults([item]);
         if (tui.fullScreen) {
-          await tui.view({
+          await showSkillReportDetailsInteractive(home, tui, item, {
             breadcrumb: `Audit Installed Skills › ${selected}`,
-            subtitle: `Audit Result: ${selected}`,
-            lines: buildSkillAuditDetailLines(item, res.warning ? [res.warning] : []),
-            footerHint: '↑/↓/PgUp/PgDn Scroll  ·  Enter/Esc/q Back',
+            title: `Audit Result: ${selected}`,
+            extraWarnings: res.warning ? [res.warning] : [],
           });
         } else {
           const lines = [];
@@ -1325,7 +1597,7 @@ async function interactiveAuditMenu(home, tui, env) {
         });
       } else {
         const summary = summarizeAuditResults(results);
-        await showAuditResultsInteractive(tui, results, summary, {
+        await showAuditResultsInteractive(home, tui, results, summary, {
           breadcrumb: 'Audit Installed Skills',
           title: 'Full Audit Results',
           warnings,
@@ -1345,52 +1617,6 @@ function formatShortCommit(commit) {
   const clean = sanitizeTerminalText(String(commit ?? ''));
   if (clean.startsWith('tree-')) return clean.slice(0, 13);
   return clean.slice(0, 8);
-}
-
-function buildManageListViewLines(res) {
-  const lines = [
-    { text: `Tracked (${res.tracked.length}) · Unmanaged (${res.untracked.length})`, tone: 'bold' },
-  ];
-
-  if (res.tracked.length === 0 && res.untracked.length === 0) {
-    lines.push('');
-    lines.push({ text: '  (no skills installed)', tone: 'dim' });
-    return lines;
-  }
-
-  if (res.tracked.length > 0) {
-    lines.push('');
-    const maxNameLen = Math.max(0, ...res.tracked.map((s) => sanitizeTerminalText(s.name).length));
-    for (const s of res.tracked) {
-      const verdict = sanitizeTerminalText(String(s.auditVerdict || 'UNKNOWN'));
-      const tag = `[${verdict}]`.padEnd(9);
-      const tone =
-        verdict === 'PASS'
-          ? 'green'
-          : verdict === 'WARN'
-            ? 'yellow'
-            : verdict === 'BLOCK'
-              ? 'red'
-              : 'dim';
-      const cleanName = sanitizeTerminalText(s.name).padEnd(maxNameLen);
-      const shortCommit = formatShortCommit(s.commit);
-      const missingSuffix = s.present ? '' : '  [MISSING]';
-      lines.push({
-        text: `  ${tag}  ${cleanName}  ${shortCommit} (${sanitizeTerminalText(s.sourceType)})${missingSuffix}`,
-        tone,
-      });
-    }
-  }
-
-  if (res.untracked.length > 0) {
-    lines.push('');
-    lines.push({ text: `Unmanaged (${res.untracked.length})`, tone: 'bold' });
-    for (const u of res.untracked) {
-      lines.push(`  - ${sanitizeTerminalText(u)}`);
-    }
-  }
-
-  return lines;
 }
 
 const VERIFY_SORT_RANK = Object.freeze({
@@ -1467,6 +1693,195 @@ function buildManageVerifyViewLines(res) {
   return lines;
 }
 
+async function interactiveManageList(home, tui) {
+  if (!tui.fullScreen) {
+    const res = listSkills(home);
+    const lines = [
+      `Tracked (${res.tracked.length}): ${res.tracked.map((s) => `${s.name}[${s.approved ? 'APPROVED' : s.auditVerdict}]`).join(', ') || 'none'}`,
+      `Unmanaged (${res.untracked.length}): ${res.untracked.join(', ') || 'none'}`,
+    ];
+    await tui.view({
+      breadcrumb: 'Manage Skills › List',
+      subtitle: 'Installed Skills',
+      lines,
+    });
+    return;
+  }
+
+  let selectedIndex = 0;
+  while (true) {
+    const res = listSkills(home);
+    if (res.tracked.length === 0 && res.untracked.length === 0) {
+      await tui.view({
+        breadcrumb: 'Manage Skills › List',
+        subtitle: 'Tracked (0) · Unmanaged (0)',
+        lines: [{ text: '  (no skills installed)', tone: 'dim' }],
+        footerHint: 'Enter/Esc/q Back',
+      });
+      return;
+    }
+
+    const ver = verifySkills(home);
+    const verifyByName = new Map(ver.results.map((r) => [r.name, r.status]));
+
+    const trackedRows = res.tracked
+      .map((s) => {
+        const vStatus = verifyByName.get(s.name) ?? (s.present ? 'OK' : 'MISSING');
+        const verified = vStatus === 'OK';
+        const approved = Boolean(verified && s.approved);
+        const displayStatus = approved
+          ? 'APPROVED'
+          : sanitizeTerminalText(String(s.auditVerdict || 'UNKNOWN'));
+        return {
+          kind: 'tracked',
+          name: s.name,
+          entry: s,
+          verifyStatus: vStatus,
+          verified,
+          approved,
+          displayStatus,
+          rawTag: `[${displayStatus}]`,
+        };
+      })
+      .sort((a, b) => {
+        const ra = MANAGE_LIST_SORT_RANK[a.displayStatus] ?? 99;
+        const rb = MANAGE_LIST_SORT_RANK[b.displayStatus] ?? 99;
+        if (ra !== rb) return ra - rb;
+        return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+      });
+
+    const unmanagedRows = res.untracked.map((name) => ({
+      kind: 'unmanaged',
+      name,
+      entry: null,
+      verifyStatus: 'UNTRACKED',
+      verified: false,
+      approved: false,
+      displayStatus: 'UNMANAGED',
+      rawTag: '[UNMANAGED]',
+    }));
+
+    const allRows = [...trackedRows, ...unmanagedRows];
+    const maxTagLen = Math.max(7, ...allRows.map((r) => r.rawTag.length));
+    const maxNameLen = Math.max(0, ...allRows.map((r) => sanitizeTerminalText(r.name).length));
+
+    const items = allRows.map((row) => {
+      if (row.kind === 'tracked') {
+        const statusSuffix =
+          row.verifyStatus === 'MISSING'
+            ? '  [MISSING]'
+            : row.verifyStatus === 'DRIFT'
+              ? '  [DRIFT]'
+              : '';
+        return {
+          id: row.name,
+          tag: row.rawTag.padEnd(maxTagLen),
+          tagTone: verdictTone(row.displayStatus),
+          label: sanitizeTerminalText(row.name).padEnd(maxNameLen),
+          stats: `${formatShortCommit(row.entry.commit)} (${sanitizeTerminalText(row.entry.sourceType)})${statusSuffix}`,
+        };
+      }
+      return {
+        id: row.name,
+        tag: row.rawTag.padEnd(maxTagLen),
+        tagTone: 'dim',
+        label: sanitizeTerminalText(row.name).padEnd(maxNameLen),
+        stats: 'unmanaged',
+      };
+    });
+
+    const approvedCount = trackedRows.filter((r) => r.approved).length;
+    const approvedSeg = approvedCount > 0 ? ` · ${approvedCount} APPROVED` : '';
+    const subtitle = `Tracked (${res.tracked.length}) · Unmanaged (${res.untracked.length})${approvedSeg}`;
+
+    selectedIndex = Math.max(0, Math.min(items.length - 1, selectedIndex));
+    const picked = await tui.select({
+      breadcrumb: 'Manage Skills › List',
+      subtitle,
+      items,
+      initialIndex: selectedIndex,
+      allowBack: true,
+      backLabel: 'Back',
+      actionKeys: ['a'],
+      footerHint: '↑/↓ Move  ·  Enter Details  ·  a Approve/Clear  ·  Esc/q Back',
+    });
+    if (picked === null) return;
+
+    if (picked && typeof picked === 'object' && picked.__tuiAction && picked.key === 'a') {
+      selectedIndex = picked.index ?? selectedIndex;
+      const row = allRows.find((r) => r.name === picked.id);
+      if (!row) continue;
+      await toggleSkillApprovalInteractive(home, tui, {
+        skill: row.name,
+        verdict: row.kind === 'tracked' ? row.entry.auditVerdict : 'UNMANAGED',
+        tracked: row.kind === 'tracked',
+        verified: row.verified,
+        approved: row.approved,
+        breadcrumb: 'Manage Skills › List',
+      });
+      continue;
+    }
+
+    const rowIdx = allRows.findIndex((r) => r.name === picked);
+    if (rowIdx !== -1) selectedIndex = rowIdx;
+    const row = allRows[rowIdx];
+    if (!row) continue;
+
+    if (row.kind === 'unmanaged') {
+      await tui.view({
+        breadcrumb: `Manage Skills › List › ${row.name}`,
+        subtitle: `Unmanaged Skill — ${row.name}`,
+        lines: [
+          { text: `Skill:   ${row.name}`, tone: 'bold' },
+          { text: 'Status:  unmanaged', tone: 'dim' },
+          '',
+          'Adopt this skill via "Manage Skills › Adopt" or "rsm adopt" to track digests and enable approval.',
+        ],
+        footerHint: 'Enter/Esc/q Back',
+      });
+      continue;
+    }
+
+    let audit = null;
+    try {
+      audit = readAudit(home, row.entry.name, row.entry.commit);
+    } catch {
+      audit = null;
+    }
+    let reportBody = '';
+    if (audit && typeof audit.body === 'string') {
+      const marker = '## Blind Review Report';
+      const idx = audit.body.indexOf(marker);
+      reportBody = idx !== -1 ? audit.body.slice(idx + marker.length).trim() : audit.body.trim();
+    }
+
+    const detailItem = {
+      skill: row.entry.name,
+      verdict: row.entry.auditVerdict,
+      mode: audit?.origin ?? null,
+      runner: audit?.runner ?? null,
+      tracked: true,
+      verified: row.verified,
+      verifyStatus: row.verifyStatus,
+      source: row.entry.source,
+      sourceType: row.entry.sourceType,
+      installedAt: row.entry.installedAt,
+      digest: row.entry.commit,
+      auditFile: row.entry.auditFile ?? audit?.auditFile ?? null,
+      auditPath: audit?.auditPath ?? null,
+      overrideReason: row.entry.overrideReason ?? null,
+      reportBody,
+      staticScan: null,
+      triggerCollisions: [],
+    };
+
+    await showSkillReportDetailsInteractive(home, tui, detailItem, {
+      breadcrumb: `Manage Skills › List › ${row.entry.name}`,
+      title: `Skill Details — ${row.entry.name}`,
+    });
+  }
+}
+
 async function interactiveManageMenu(home, tui, env) {
   while (true) {
     const choice = await tui.select({
@@ -1486,18 +1901,7 @@ async function interactiveManageMenu(home, tui, env) {
 
     try {
       if (choice === 'list') {
-        const res = listSkills(home);
-        const lines = tui.fullScreen
-          ? buildManageListViewLines(res)
-          : [
-              `Tracked (${res.tracked.length}): ${res.tracked.map((s) => `${s.name}[${s.auditVerdict}]`).join(', ') || 'none'}`,
-              `Unmanaged (${res.untracked.length}): ${res.untracked.join(', ') || 'none'}`,
-            ];
-        await tui.view({
-          breadcrumb: 'Manage Skills › List',
-          subtitle: 'Installed Skills',
-          lines,
-        });
+        await interactiveManageList(home, tui);
       } else if (choice === 'verify') {
         const res = verifySkills(home);
         const lines = tui.fullScreen
@@ -1806,6 +2210,9 @@ export async function runCli(argv = [], io = {}) {
     if (flags.force && command !== 'audit') {
       throw new RsmError('INVALID_USAGE', 'Flag --force is only supported on "rsm audit"', 2);
     }
+    if (flags.clear && command !== 'approve') {
+      throw new RsmError('INVALID_USAGE', 'Flag --clear is only supported on "rsm approve"', 2);
+    }
     if (
       (flags.reasoningEffort !== undefined ||
         flags.maxTokens !== undefined ||
@@ -1822,13 +2229,25 @@ export async function runCli(argv = [], io = {}) {
     switch (command) {
       case 'list': {
         const res = listSkills(home);
+        const verifiedApproved = new Map();
+        for (const s of res.tracked) {
+          if (s.approved && s.present) {
+            try {
+              verifiedApproved.set(s.name, verifySkills(home, s.name).ok);
+            } catch {
+              verifiedApproved.set(s.name, false);
+            }
+          } else {
+            verifiedApproved.set(s.name, false);
+          }
+        }
         const lines = [
           `Tracked skills (${res.tracked.length}):`,
           ...(res.tracked.length > 0
-            ? res.tracked.map(
-                (s) =>
-                  `  - ${s.name}  [${s.auditVerdict}]  ${s.commit}  (${s.sourceType}${s.present ? '' : ', MISSING'})`
-              )
+            ? res.tracked.map((s) => {
+                const tag = verifiedApproved.get(s.name) ? 'APPROVED' : s.auditVerdict;
+                return `  - ${s.name}  [${tag}]  ${s.commit}  (${s.sourceType}${s.present ? '' : ', MISSING'})`;
+              })
             : ['  (none)']),
           `Unmanaged skills (${res.untracked.length}):`,
           ...(res.untracked.length > 0 ? res.untracked.map((u) => `  - ${u}`) : ['  (none)']),
@@ -2309,6 +2728,39 @@ export async function runCli(argv = [], io = {}) {
           ...(applied.backupId ? [`Backup:  ${applied.backupId}`] : []),
         ].join('\n');
         emitSuccess('apply', applied, human, { json, stdout });
+        return 0;
+      }
+
+      case 'approve': {
+        if (args.length !== 1) {
+          throw new RsmError(
+            'INVALID_USAGE',
+            'Usage: rsm approve <name> [--reason "<note>"] [--clear] [--json]',
+            2
+          );
+        }
+        if (flags.clear && flags.reason !== undefined) {
+          throw new RsmError('INVALID_USAGE', 'Cannot combine --clear and --reason', 2);
+        }
+        if (flags.reason !== undefined && flags.reason.trim().length === 0) {
+          throw new RsmError('INVALID_USAGE', 'Flag --reason must not be empty', 2);
+        }
+        const res = approveSkill(home, args[0], {
+          reason: flags.reason ?? null,
+          clear: Boolean(flags.clear),
+        });
+        const human = res.approved
+          ? [
+              `Approved: ${res.name}`,
+              `Digest:   ${res.digest}`,
+              `At:       ${res.approvedAt}`,
+              ...(res.reason ? [`Reason:   ${sanitizeTerminalText(res.reason)}`] : []),
+            ].join('\n')
+          : [
+              `Cleared approval: ${res.name}`,
+              ...(res.previousApprovedDigest ? [`Previous digest: ${res.previousApprovedDigest}`] : []),
+            ].join('\n');
+        emitSuccess('approve', res, human, { json, stdout });
         return 0;
       }
 

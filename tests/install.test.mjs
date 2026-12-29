@@ -278,3 +278,9 @@ test('distribution: bundled companion SKILL.md documents read-only installed-ski
   assert.match(raw, /auto-adopt/i);
   assert.equal(raw.includes('--static-only'), false, 'companion SKILL.md must not document removed --static-only flag');
 });
+
+test('distribution: bundled companion SKILL.md documents strictly owner-directed rsm approve and prohibits agent auto-approval', () => {
+  const raw = fs.readFileSync(BUNDLED_SKILL_MD, 'utf8');
+  assert.match(raw, /rsm approve <name> \[--reason "<note>"\] \[--clear\]/);
+  assert.match(raw, /NEVER run `rsm approve`[\s\S]*explicit Owner/i);
+});

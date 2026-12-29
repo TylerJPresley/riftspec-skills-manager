@@ -69,8 +69,15 @@ function canonicalizeLockEntry(entry) {
     auditFile: entry.auditFile ?? null,
     auditVerdict: entry.auditVerdict,
     overrideReason: entry.overrideReason ?? null,
+    approvedDigest: entry.approvedDigest ?? null,
+    approvedAt: entry.approvedAt ?? null,
+    approvedReason: entry.approvedReason ?? null,
     files: sortFileMap(entry.files),
   };
+}
+
+export function isSkillApprovedForDigest(entry, currentDigest) {
+  return Boolean(entry?.approvedDigest && currentDigest && entry.approvedDigest === currentDigest);
 }
 
 export function readLock(home) {
@@ -266,10 +273,14 @@ export function listSkills(home) {
 
   const tracked = Object.keys(lock.skills)
     .sort(comparePosix)
-    .map((name) => ({
-      ...canonicalizeLockEntry(lock.skills[name]),
-      present: installedSet.has(name),
-    }));
+    .map((name) => {
+      const entry = canonicalizeLockEntry(lock.skills[name]);
+      return {
+        ...entry,
+        approved: isSkillApprovedForDigest(entry, entry.commit),
+        present: installedSet.has(name),
+      };
+    });
 
   const untracked = installedDirs.filter(
     (dirName) => !Object.prototype.hasOwnProperty.call(lock.skills, dirName)
@@ -437,7 +448,10 @@ export function applySkill(home, name, { commit, allowBlock = false, reason = nu
     throw err;
   }
 
-  // 4. Write canonical lockfile entry atomically
+  // 4. Write canonical lockfile entry atomically (clear stale approval whenever commit changes)
+  const keepApproval = Boolean(
+    previousLockEntry && isSkillApprovedForDigest(previousLockEntry, staged.digest)
+  );
   const lockEntry = canonicalizeLockEntry({
     name,
     sourceType: staged.sourceType,
@@ -448,6 +462,9 @@ export function applySkill(home, name, { commit, allowBlock = false, reason = nu
     auditFile: auditRelPath(name, staged.digest),
     auditVerdict: isBlocked ? 'BLOCK' : audit.verdict,
     overrideReason: isBlocked ? trimmedReason : null,
+    approvedDigest: keepApproval ? previousLockEntry.approvedDigest : null,
+    approvedAt: keepApproval ? previousLockEntry.approvedAt : null,
+    approvedReason: keepApproval ? previousLockEntry.approvedReason : null,
     files: copiedFiles,
   });
 
@@ -641,10 +658,18 @@ export function rollbackSkill(home, name, { backup = null } = {}) {
   let tracked;
   let lockEntry = null;
   if (meta && meta.previousLockEntry !== null && meta.previousLockEntry !== undefined) {
+    const currentLockEntry = lock.skills[name] ?? null;
+    const restoredCommit = meta.previousLockEntry.commit;
+    const keepApproval = Boolean(
+      currentLockEntry && isSkillApprovedForDigest(currentLockEntry, restoredCommit)
+    );
     lockEntry = canonicalizeLockEntry({
       ...meta.previousLockEntry,
       name,
       installedAt: new Date().toISOString(),
+      approvedDigest: keepApproval ? currentLockEntry.approvedDigest : null,
+      approvedAt: keepApproval ? currentLockEntry.approvedAt : null,
+      approvedReason: keepApproval ? currentLockEntry.approvedReason : null,
       files: restoredFiles,
     });
     lock.skills[name] = lockEntry;
@@ -925,5 +950,77 @@ export function recordAuditMetadata(
     reason: null,
     name,
     lockEntry: canonicalizeLockEntry(lock.skills[name]),
+  };
+}
+
+export function approveSkill(home, name, { reason = null, clear = false } = {}) {
+  validateSkillName(name);
+
+  const lock = readLock(home);
+  if (!Object.prototype.hasOwnProperty.call(lock.skills, name)) {
+    throw new RsmError(
+      'SKILL_NOT_FOUND',
+      `Skill '${name}' is untracked (not found in skills-lock.json)`,
+      1
+    );
+  }
+
+  const entry = canonicalizeLockEntry(lock.skills[name]);
+  const previousApprovedDigest = entry.approvedDigest ?? null;
+
+  if (clear === true) {
+    lock.skills[name] = canonicalizeLockEntry({
+      ...entry,
+      approvedDigest: null,
+      approvedAt: null,
+      approvedReason: null,
+    });
+    writeLock(home, lock);
+    return {
+      name,
+      approved: false,
+      digest: null,
+      previousApprovedDigest,
+      approvedAt: null,
+      reason: null,
+    };
+  }
+
+  const v = verifySkills(home, name).results[0];
+  if (v.status === 'MISSING') {
+    throw new RsmError(
+      'SKILL_MISSING',
+      `Skill '${name}' is MISSING on disk and cannot be approved`,
+      1
+    );
+  }
+  if (v.status !== 'OK') {
+    throw new RsmError(
+      'SKILL_DRIFT',
+      `Skill '${name}' has DRIFT on disk and cannot be approved`,
+      1
+    );
+  }
+
+  const approvedAt = new Date().toISOString();
+  const normalizedReason =
+    typeof reason === 'string' && reason.trim().length > 0
+      ? reason.trim().replace(/\r?\n/g, ' ')
+      : null;
+
+  lock.skills[name] = canonicalizeLockEntry({
+    ...entry,
+    approvedDigest: entry.commit,
+    approvedAt,
+    approvedReason: normalizedReason,
+  });
+  writeLock(home, lock);
+
+  return {
+    name,
+    approved: true,
+    digest: entry.commit,
+    approvedAt,
+    reason: normalizedReason,
   };
 }

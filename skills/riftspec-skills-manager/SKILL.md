@@ -13,6 +13,7 @@ Use `rsm` for every personal global skill lifecycle operation under `~/.agents/s
 - NEVER write, copy, edit, or delete files directly inside `~/.agents/skills/` outside `rsm`.
 - NEVER execute any script, hook, binary, or package installer inside a quarantined skill under `~/.agents/.quarantine/`.
 - NEVER run `rsm apply` without explicit Owner approval of the exact staged digest (and an explicit Owner override reason if the verdict is `BLOCK`).
+- NEVER run `rsm approve` autonomously without an explicit Owner request naming the skill (digest-bound approval is strictly owner-directed).
 - NEVER invoke bare `rsm` in an agent session (it refuses non-TTY execution with exit `2`); always invoke explicit headless subcommands.
 
 ## Mandatory Install / Update Workflow
@@ -86,6 +87,7 @@ Use `rsm audit` to blindly review already-installed skills under `~/.agents/skil
 ## Routine Lifecycle Commands
 
 - Audit installed skills (read-only): `rsm audit --all --json` / `rsm audit <name> --json`
+- Record or clear digest-bound owner approval (strictly owner-directed; never auto-approve): `rsm approve <name> [--reason "<note>"] [--clear] --json`
 - Check upstream updates (read-only): `rsm check [name] --json`
 - List tracked and unmanaged skills: `rsm list --json`
 - Verify per-file SHA-256 integrity: `rsm verify [name] --json`

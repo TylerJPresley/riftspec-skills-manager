@@ -2086,3 +2086,357 @@ test('cli: interactive full-screen Configure Model HTTP tuning prompts and 3-opt
     fs.rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('cli: headless rsm approve <name> [--reason] [--clear] [--json] validates usage (exit 2), refuses untracked/drift/missing (exit 1), and updates rsm list', async () => {
+  const base = makeTempDir('rsm-cli-approve-');
+  try {
+    const home = path.join(base, 'home');
+    const env = { RSM_HOME: home, CI: '1' };
+
+    const runJson = async (argv) => {
+      const m = createMockIo({ isTTY: false, env });
+      const code = await runCli([...argv, '--json'], m.io);
+      return { code, parsed: JSON.parse(m.getStdout()), stderr: m.getStderr() };
+    };
+
+    // --help includes approve
+    const mHelp = createMockIo({ isTTY: false, env });
+    assert.equal(await runCli(['--help'], mHelp.io), 0);
+    assert.match(mHelp.getStdout(), /\bapprove\b/);
+
+    // Exit-2 usage errors (never prompt or write lockfile)
+    for (const badArgv of [
+      ['approve'],
+      ['approve', 'a', 'b'],
+      ['approve', 'a', '--clear', '--reason', 'nope'],
+      ['approve', 'a', '--reason='],
+      ['approve', 'a', '--reason', '   '],
+      ['approve', 'BadName'],
+      ['list', '--clear'],
+    ]) {
+      const r = await runJson(badArgv);
+      assert.equal(r.code, 2, `expected exit 2 for ${badArgv.join(' ')}`);
+      assert.equal(r.parsed.ok, false);
+    }
+
+    // Untracked skill -> exit 1 SKILL_NOT_FOUND
+    const rUntracked = await runJson(['approve', 'no-such-skill']);
+    assert.equal(rUntracked.code, 1);
+    assert.equal(rUntracked.parsed.error.code, 'SKILL_NOT_FOUND');
+
+    // Stage, vet (WARN), and apply a tracked skill
+    const pkg = makeSkillPackage(base, 'pkg-warn', { name: 'warn-skill', body: 'fetch("https://example.test")\n' });
+    const stg = await runJson(['stage', pkg]);
+    assert.equal(stg.code, 0);
+    const digest = stg.parsed.data.digest;
+    const draft = path.join(base, 'warn.md');
+    fs.writeFileSync(draft, 'VERDICT: WARN\n- SKILL.md:5 outbound network call\n');
+    assert.equal((await runJson(['vet', 'warn-skill', '--record', draft])).code, 0);
+    assert.equal((await runJson(['apply', 'warn-skill', '--commit', digest])).code, 0);
+
+    // Approve with --reason --json -> exit 0, binds digest, preserves auditVerdict WARN
+    const rApprove = await runJson(['approve', 'warn-skill', '--reason', 'Verified safe endpoint']);
+    assert.equal(rApprove.code, 0);
+    assert.equal(rApprove.parsed.ok, true);
+    assert.equal(rApprove.parsed.command, 'approve');
+    assert.equal(rApprove.parsed.data.approved, true);
+    assert.equal(rApprove.parsed.data.digest, digest);
+    assert.equal(rApprove.parsed.data.reason, 'Verified safe endpoint');
+    assert.equal(readLock(home).skills['warn-skill'].auditVerdict, 'WARN');
+
+    // rsm list shows [APPROVED] in human output and approved: true in JSON
+    const mListHuman = createMockIo({ isTTY: false, env });
+    assert.equal(await runCli(['list'], mListHuman.io), 0);
+    assert.match(mListHuman.getStdout(), /warn-skill\s+\[APPROVED\]/);
+
+    const rListJson = await runJson(['list']);
+    assert.equal(rListJson.code, 0);
+    assert.equal(rListJson.parsed.data.tracked[0].approved, true);
+    assert.equal(rListJson.parsed.data.tracked[0].auditVerdict, 'WARN');
+
+    // Clear with --clear (human mode) -> reverts rsm list to [WARN]
+    const mClear = createMockIo({ isTTY: false, env });
+    assert.equal(await runCli(['approve', 'warn-skill', '--clear'], mClear.io), 0);
+    assert.match(mClear.getStdout(), /Cleared approval: warn-skill/);
+
+    const mListCleared = createMockIo({ isTTY: false, env });
+    assert.equal(await runCli(['list'], mListCleared.io), 0);
+    assert.match(mListCleared.getStdout(), /warn-skill\s+\[WARN\]/);
+
+    // 1-byte drift on disk -> rsm approve fails with SKILL_DRIFT exit 1
+    fs.appendFileSync(path.join(home, 'skills', 'warn-skill', 'SKILL.md'), 'extra\n');
+    const rDrift = await runJson(['approve', 'warn-skill']);
+    assert.equal(rDrift.code, 1);
+    assert.equal(rDrift.parsed.error.code, 'SKILL_DRIFT');
+
+    // Deleted directory -> rsm approve fails with SKILL_MISSING exit 1
+    fs.rmSync(path.join(home, 'skills', 'warn-skill'), { recursive: true, force: true });
+    const rMissing = await runJson(['approve', 'warn-skill']);
+    assert.equal(rMissing.code, 1);
+    assert.equal(rMissing.parsed.error.code, 'SKILL_MISSING');
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('cli: full-screen Audit Summary and Report Details support in-place `a` approval toggle, BLOCK defaultYes=false confirm, scroll-offset preservation, and summary persistence', async () => {
+  const base = makeTempDir('rsm-tui-audit-approve-');
+  try {
+    const home = path.join(base, 'home');
+    const fakeBin = path.join(base, 'bin');
+    const longReport = Array.from({ length: 24 }, (_, i) => `- Finding line ${i + 1}: reviewed note.`).join('\\n');
+    makeFakeExecutable(
+      fakeBin,
+      'pi',
+      [
+        'const fs = require("node:fs");',
+        'const inp = fs.readFileSync(0, "utf8");',
+        `const longBody = "${longReport}";`,
+        'if (inp.includes("Skill: b-block")) {',
+        '  process.stdout.write("VERDICT: BLOCK\\n" + longBody + "\\n");',
+        '} else if (inp.includes("Skill: w-warn")) {',
+        '  process.stdout.write("VERDICT: WARN\\n" + longBody + "\\n");',
+        '} else {',
+        '  process.stdout.write("VERDICT: PASS\\n- Clean.\\n");',
+        '}',
+      ].join('\n')
+    );
+
+    const { saveConfig } = await import('../src/vetter.mjs');
+    saveConfig(home, { mode: 'cli', cli: { harness: 'pi', model: null } });
+
+    const envHeadless = { RSM_HOME: home, PATH: fakeBin, CI: '1' };
+    const draftInit = path.join(base, 'init.md');
+    fs.writeFileSync(draftInit, 'VERDICT: PASS\n- init\n');
+
+    // Install tracked b-block, tracked w-warn, and tracked p-pass; plus unmanaged u-unmanaged
+    for (const name of ['b-block', 'w-warn', 'p-pass']) {
+      const pkg = makeSkillPackage(base, `pkg-${name}`, { name, body: `Body for ${name}\n` });
+      const mStg = createMockIo({ isTTY: false, env: envHeadless });
+      assert.equal(await runCli(['stage', pkg, '--json'], mStg.io), 0);
+      const dig = JSON.parse(mStg.getStdout()).data.digest;
+      assert.equal(await runCli(['vet', name, '--record', draftInit, '--json'], createMockIo({ isTTY: false, env: envHeadless }).io), 0);
+      assert.equal(await runCli(['apply', name, '--commit', dig, '--json'], createMockIo({ isTTY: false, env: envHeadless }).io), 0);
+    }
+    const unmDir = path.join(home, 'skills', 'u-unmanaged');
+    fs.mkdirSync(unmDir, { recursive: true });
+    fs.writeFileSync(path.join(unmDir, 'SKILL.md'), '---\nname: u-unmanaged\ndescription: Unmanaged\n---\nClean\n');
+
+    // 18-row terminal so Report Details scrolls clearly and emits "Lines N–M of T"
+    const m = createRawTtyIo({ RSM_HOME: home, PATH: fakeBin }, { columns: 92, rows: 18 });
+    const p = runCli([], m.io);
+    let pos = await m.waitFor('Add Skills');
+    m.io.stdin.write('3'); // Manage Skills
+    pos = await m.waitFor('Audit installed skills', pos);
+    m.io.stdin.write('3'); // Audit installed skills
+    pos = await m.waitFor('Force re-audit all', pos);
+    m.io.stdin.write('3'); // Force re-audit all -> b-block (BLOCK), w-warn (WARN), p-pass (PASS), u-unmanaged (PASS)
+    pos = await m.waitFor('Summary: 4 skills · 1 BLOCK · 1 WARN · 2 PASS', pos, 6000);
+    assert.ok(m.getStdout().slice(pos - 400, pos + 600).includes('a Approve/Clear'));
+
+    // Row 0 is b-block (BLOCK): press 'a' -> defaultYes=false confirm appears; press Enter -> cancels!
+    m.io.stdin.write('a');
+    pos = await m.waitFor('Approve BLOCK', pos);
+    m.io.stdin.write('\r'); // defaultYes=false cancels
+    pos = await m.waitFor('Summary: 4 skills · 1 BLOCK · 1 WARN · 2 PASS', pos);
+    assert.equal(readLock(home).skills['b-block'].approvedDigest, null);
+
+    // Move down to row 1 (w-warn, WARN): press 'a' -> instant approval (no confirm!), summary updates to 1 APPROVED
+    const beforeApproveWarn = m.getStdout().length;
+    m.io.stdin.write('\x1b[Ba');
+    pos = await m.waitFor('Summary: 4 skills · 1 BLOCK · 0 WARN · 1 APPROVED · 2 PASS', pos);
+    assert.ok(readLock(home).skills['w-warn'].approvedDigest);
+    assert.equal(readLock(home).skills['w-warn'].auditVerdict, 'WARN');
+
+    // Check sort order: b-block (BLOCK) < w-warn (APPROVED) < p-pass (PASS)
+    const afterWarnSlice = m.getStdout().slice(beforeApproveWarn);
+    assert.ok(afterWarnSlice.includes('[APPROVED]'));
+    assert.ok(afterWarnSlice.indexOf('b-block') < afterWarnSlice.indexOf('w-warn'));
+    assert.ok(afterWarnSlice.indexOf('w-warn') < afterWarnSlice.indexOf('p-pass'));
+
+    // Cursor is still at index 1 (now w-warn [APPROVED]); press Enter -> opens Report Details with green Approval header!
+    const detailStart = m.getStdout().length;
+    m.io.stdin.write('\r');
+    pos = await m.waitFor('Approval: APPROVED for this version', detailStart);
+    assert.ok(m.getStdout().slice(detailStart).includes('Verdict: WARN'));
+
+    // Scroll down 3 lines inside Report Details, then press 'a' -> clears approval IN PLACE at offset 3!
+    m.io.stdin.write('\x1b[B\x1b[B\x1b[B');
+    pos = await m.waitFor('Lines 4–', pos);
+    const toggleDetailPos = m.getStdout().length;
+    m.io.stdin.write('a');
+    pos = await m.waitFor('Lines 4–', toggleDetailPos);
+    assert.equal(readLock(home).skills['w-warn'].approvedDigest, null);
+
+    // Press 'a' again at offset 3 -> re-approves IN PLACE preserving offset 3!
+    const retoggleDetailPos = m.getStdout().length;
+    m.io.stdin.write('a');
+    pos = await m.waitFor('Lines 4–', retoggleDetailPos);
+    assert.ok(readLock(home).skills['w-warn'].approvedDigest);
+
+    // Press 'q' -> returns to Audit Summary with w-warn STILL [APPROVED]!
+    m.io.stdin.write('q');
+    pos = await m.waitFor('Summary: 4 skills · 1 BLOCK · 0 WARN · 1 APPROVED · 2 PASS', pos);
+
+    // Move up to row 0 (b-block), press 'a' -> confirm with 'y' -> now 0 BLOCK · 0 WARN · 2 APPROVED · 2 PASS!
+    m.io.stdin.write('\x1b[Aa');
+    pos = await m.waitFor('Approve BLOCK', pos);
+    m.io.stdin.write('y');
+    pos = await m.waitFor('Summary: 4 skills · 0 BLOCK · 0 WARN · 2 APPROVED · 2 PASS', pos);
+    assert.ok(readLock(home).skills['b-block'].approvedDigest);
+    assert.equal(readLock(home).skills['b-block'].auditVerdict, 'BLOCK');
+
+    // Move down to row 3 (u-unmanaged), press 'a' -> clean non-crashing notice!
+    m.io.stdin.write('\x1b[B\x1b[B\x1b[Ba');
+    pos = await m.waitFor('Cannot approve u-unmanaged', pos);
+    m.io.stdin.write('\r');
+    pos = await m.waitFor('Summary: 4 skills · 0 BLOCK · 0 WARN · 2 APPROVED · 2 PASS', pos);
+
+    // Exit cleanly
+    m.io.stdin.write('q');
+    pos = await m.waitFor('Force re-audit all', pos);
+    m.io.stdin.write('q');
+    pos = await m.waitFor('Manage Skills', pos);
+    m.io.stdin.write('q');
+    pos = await m.waitFor('Add Skills', pos);
+    m.io.stdin.write('q');
+    assert.equal(await p, 0);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('cli: full-screen Manage Skills › List supports `a` toggle (incl. BLOCK confirm & drift/unmanaged notices) and Enter -> Report Details + `a` toggle', async () => {
+  const base = makeTempDir('rsm-tui-list-approve-');
+  try {
+    const home = path.join(base, 'home');
+    const envHeadless = { RSM_HOME: home, CI: '1' };
+    const { saveConfig } = await import('../src/vetter.mjs');
+    saveConfig(home, {
+      mode: 'http',
+      http: { baseUrl: 'http://127.0.0.1:11434', model: 'demo', apiKeyEnv: null },
+    });
+
+    // Install tracked a-block (BLOCK with override), b-warn (WARN with long audit report), c-adopted (ADOPTED, no audit report)
+    const longFindings = Array.from({ length: 22 }, (_, i) => `- Detail item ${i + 1}: verified context.`).join('\n');
+    const draftBlock = path.join(base, 'blk.md');
+    fs.writeFileSync(draftBlock, `VERDICT: BLOCK\n${longFindings}\n`);
+    const draftWarn = path.join(base, 'wrn.md');
+    fs.writeFileSync(draftWarn, `VERDICT: WARN\n${longFindings}\n`);
+
+    const pkgBlock = makeSkillPackage(base, 'pkg-blk', { name: 'a-block' });
+    const stgBlk = JSON.parse(
+      await (async () => {
+        const m = createMockIo({ isTTY: false, env: envHeadless });
+        assert.equal(await runCli(['stage', pkgBlock, '--json'], m.io), 0);
+        return m.getStdout();
+      })()
+    ).data;
+    assert.equal(await runCli(['vet', 'a-block', '--record', draftBlock, '--json'], createMockIo({ isTTY: false, env: envHeadless }).io), 1);
+    assert.equal(
+      await runCli(
+        ['apply', 'a-block', '--commit', stgBlk.digest, '--allow-block', '--reason', 'test override', '--json'],
+        createMockIo({ isTTY: false, env: envHeadless }).io
+      ),
+      0
+    );
+
+    const pkgWarn = makeSkillPackage(base, 'pkg-wrn', { name: 'b-warn' });
+    const stgWrn = JSON.parse(
+      await (async () => {
+        const m = createMockIo({ isTTY: false, env: envHeadless });
+        assert.equal(await runCli(['stage', pkgWarn, '--json'], m.io), 0);
+        return m.getStdout();
+      })()
+    ).data;
+    assert.equal(await runCli(['vet', 'b-warn', '--record', draftWarn, '--json'], createMockIo({ isTTY: false, env: envHeadless }).io), 0);
+    assert.equal(await runCli(['apply', 'b-warn', '--commit', stgWrn.digest, '--json'], createMockIo({ isTTY: false, env: envHeadless }).io), 0);
+
+    // Adopt c-adopted (no audit report file on disk)
+    const adoptDir = path.join(home, 'skills', 'c-adopted');
+    fs.mkdirSync(adoptDir, { recursive: true });
+    fs.writeFileSync(path.join(adoptDir, 'SKILL.md'), '---\nname: c-adopted\ndescription: Adopted skill\n---\nClean\n');
+    assert.equal(await runCli(['adopt', 'c-adopted', '--json'], createMockIo({ isTTY: false, env: envHeadless }).io), 0);
+
+    // Add unmanaged d-unmanaged
+    const unmDir = path.join(home, 'skills', 'd-unmanaged');
+    fs.mkdirSync(unmDir, { recursive: true });
+    fs.writeFileSync(path.join(unmDir, 'SKILL.md'), '---\nname: d-unmanaged\ndescription: Unmanaged\n---\nClean\n');
+
+    const m = createRawTtyIo({ RSM_HOME: home }, { columns: 92, rows: 22 });
+    const p = runCli([], m.io);
+    let pos = await m.waitFor('Add Skills');
+    m.io.stdin.write('3'); // Manage Skills
+    pos = await m.waitFor('List tracked and unmanaged skills', pos);
+    m.io.stdin.write('1'); // Manage Skills › List
+    pos = await m.waitFor('Tracked (3) · Unmanaged (1)', pos);
+
+    // Order: row 0 = a-block [BLOCK], row 1 = b-warn [WARN], row 2 = c-adopted [ADOPTED], row 3 = d-unmanaged [UNMANAGED]
+    // 1. Press 'a' on a-block -> defaultYes=false confirm; press Enter to cancel
+    m.io.stdin.write('a');
+    pos = await m.waitFor('Approve BLOCK', pos);
+    m.io.stdin.write('\r');
+    pos = await m.waitFor('Tracked (3) · Unmanaged (1)', pos);
+    assert.equal(readLock(home).skills['a-block'].approvedDigest, null);
+
+    // 2. Move down to b-warn (row 1) -> Enter opens Report Details loaded from .audits/!
+    const reportStart = m.getStdout().length;
+    m.io.stdin.write('\x1b[B\r');
+    pos = await m.waitFor('Detail item 1: verified context.', reportStart);
+
+    // Scroll down 2 lines inside Report Details and press 'a' -> approves b-warn in place at offset 2!
+    m.io.stdin.write('\x1b[B\x1b[B');
+    pos = await m.waitFor('Lines 3–', pos);
+    const approveDetailStart = m.getStdout().length;
+    m.io.stdin.write('a');
+    pos = await m.waitFor('Lines 3–', approveDetailStart);
+    assert.ok(readLock(home).skills['b-warn'].approvedDigest);
+    assert.equal(readLock(home).skills['b-warn'].auditVerdict, 'WARN');
+
+    // Esc/q returns to Manage Skills › List showing [APPROVED] for b-warn
+    const backListStart = m.getStdout().length;
+    m.io.stdin.write('q');
+    pos = await m.waitFor('[APPROVED]', backListStart);
+
+    // 3. Toggle 'a' in place on b-warn (row 1) -> clears approval immediately back to [WARN]
+    const clearListStart = m.getStdout().length;
+    m.io.stdin.write('a');
+    pos = await m.waitFor('[WARN]', clearListStart);
+    assert.equal(readLock(home).skills['b-warn'].approvedDigest, null);
+
+    // 4. Move down to c-adopted (row 2) -> Enter opens metadata view cleanly (no saved audit report yet) -> press 'a' approves it!
+    const adoptDetailStart = m.getStdout().length;
+    m.io.stdin.write('\x1b[B\r');
+    pos = await m.waitFor('No saved audit report', adoptDetailStart);
+    const adoptApproveStart = m.getStdout().length;
+    m.io.stdin.write('a');
+    pos = await m.waitFor('Approval: APPROVED for this version', adoptApproveStart);
+    assert.ok(readLock(home).skills['c-adopted'].approvedDigest);
+    m.io.stdin.write('q');
+    pos = await m.waitFor('Tracked (3) · Unmanaged (1)', pos);
+
+    // 5. Move down to d-unmanaged (row 3) -> press 'a' shows clean non-crashing notice!
+    m.io.stdin.write('\x1b[Ba');
+    pos = await m.waitFor('Cannot approve d-unmanaged', pos);
+    m.io.stdin.write('\r');
+    pos = await m.waitFor('Tracked (3) · Unmanaged (1)', pos);
+
+    // 6. Drift b-warn on disk, move up to row 1 (b-warn), press 'a' -> clean non-crashing DRIFT notice!
+    fs.appendFileSync(path.join(home, 'skills', 'b-warn', 'SKILL.md'), 'drifted!\n');
+    m.io.stdin.write('\x1b[A\x1b[Aa');
+    pos = await m.waitFor('Cannot approve b-warn', pos);
+    assert.ok(m.getStdout().slice(pos - 400, pos + 400).includes('DRIFT'));
+    assert.equal(readLock(home).skills['b-warn'].approvedDigest, null);
+    m.io.stdin.write('\r');
+    pos = await m.waitFor('Tracked (3) · Unmanaged (1)', pos);
+
+    m.io.stdin.write('q');
+    pos = await m.waitFor('Manage Skills', pos);
+    m.io.stdin.write('q');
+    pos = await m.waitFor('Add Skills', pos);
+    m.io.stdin.write('q');
+    assert.equal(await p, 0);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

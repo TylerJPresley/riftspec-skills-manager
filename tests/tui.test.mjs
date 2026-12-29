@@ -1212,3 +1212,115 @@ test('tui: full-screen view() word-wraps long styled bullets with tone preserved
     sess.exit();
   }
 });
+
+test('tui: select() actionKeys resolves { __tuiAction, key, id, index } case-insensitively and preserves default return when omitted', async () => {
+  const tty = makeRawTty(80, 20);
+  const sess = createTuiSession({
+    stdin: tty.stdin,
+    stdout: tty.stdout,
+    env: { TERM: 'xterm-256color' },
+    isTTY: true,
+    signalTarget: new EventEmitter(),
+  });
+  sess.enter();
+  try {
+    const items = [
+      { id: 'alpha', label: 'alpha' },
+      { id: 'beta', label: 'beta' },
+      { id: 'gamma', label: 'gamma' },
+    ];
+
+    // Lowercase 'a' on item index 1
+    const p1 = sess.select({
+      breadcrumb: 'Audit',
+      items,
+      initialIndex: 1,
+      actionKeys: ['a'],
+    });
+    tty.stdin.write('a');
+    assert.deepEqual(await p1, { __tuiAction: true, key: 'a', id: 'beta', index: 1 });
+
+    // Uppercase 'A' on moved item index 2 resolves with lowercase key 'a'
+    const p2 = sess.select({
+      breadcrumb: 'Audit',
+      items,
+      initialIndex: 0,
+      actionKeys: ['a'],
+    });
+    tty.stdin.write('\x1b[B\x1b[BA');
+    assert.deepEqual(await p2, { __tuiAction: true, key: 'a', id: 'gamma', index: 2 });
+
+    // When actionKeys is omitted, pressing 'a' is ignored and Enter still returns string id
+    const p3 = sess.select({
+      breadcrumb: 'Plain',
+      items,
+    });
+    tty.stdin.write('a\r');
+    assert.equal(await p3, 'alpha');
+  } finally {
+    sess.exit();
+  }
+});
+
+test('tui: view() supports actionKeys + initialOffset clamping and preserves default boolean return when actionKeys omitted', async () => {
+  const tty = makeRawTty(70, 14);
+  const sess = createTuiSession({
+    stdin: tty.stdin,
+    stdout: tty.stdout,
+    env: { TERM: 'xterm-256color' },
+    isTTY: true,
+    signalTarget: new EventEmitter(),
+  });
+  sess.enter();
+  try {
+    const lines = Array.from({ length: 30 }, (_, i) => `Line ${i + 1}`);
+
+    // Scroll down 4 lines and press 'a' -> returns { __tuiAction: true, key: 'a', offset: 4 }
+    const p1 = sess.view({
+      breadcrumb: 'Report',
+      subtitle: 'Details',
+      lines,
+      actionKeys: ['a'],
+    });
+    tty.stdin.write('\x1b[B\x1b[B\x1b[B\x1b[Ba');
+    assert.deepEqual(await p1, { __tuiAction: true, key: 'a', offset: 4 });
+
+    // Re-open with initialOffset: 4 -> first frame starts at Lines 5–... and pressing 'A' keeps offset 4
+    const framesBefore = tty.getFrames().length;
+    const p2 = sess.view({
+      breadcrumb: 'Report',
+      subtitle: 'Details',
+      lines,
+      initialOffset: 4,
+      actionKeys: ['a'],
+    });
+    tty.stdin.write('A');
+    assert.deepEqual(await p2, { __tuiAction: true, key: 'a', offset: 4 });
+    const reopenedFrame = stripAnsi(tty.getFrames()[framesBefore]);
+    assert.match(reopenedFrame, /Lines 5–\d+ of 30/);
+
+    // Oversized initialOffset clamps cleanly to maxOffset
+    const p3 = sess.view({
+      breadcrumb: 'Report',
+      subtitle: 'Details',
+      lines,
+      initialOffset: 999,
+      actionKeys: ['a'],
+    });
+    tty.stdin.write('a');
+    const res3 = await p3;
+    assert.equal(res3.__tuiAction, true);
+    assert.equal(res3.key, 'a');
+    assert.ok(res3.offset > 0 && res3.offset < 30);
+
+    // Without actionKeys, pressing 'a' is ignored and Enter returns true
+    const p4 = sess.view({
+      breadcrumb: 'Plain',
+      lines,
+    });
+    tty.stdin.write('a\r');
+    assert.equal(await p4, true);
+  } finally {
+    sess.exit();
+  }
+});

@@ -10,7 +10,9 @@ import { readAudit, recordAudit } from '../src/vetter.mjs';
 import {
   adoptSkills,
   applySkill,
+  approveSkill,
   getInstalledSkillsMetadata,
+  isSkillApprovedForDigest,
   listBackups,
   listSkills,
   readLock,
@@ -753,6 +755,149 @@ test('lockstore: applySkill allows model PASS/WARN with HIGH static signals (and
     });
     assert.equal(appliedBlk.auditVerdict, 'BLOCK');
     assert.equal(appliedBlk.overrideReason, 'Explicit operator approval');
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('lockstore: approveSkill binds/clears digest-bound approval, refuses untracked/DRIFT/MISSING, preserves auditVerdict & .audits/, and auto-expires on apply/rollback', () => {
+  const base = makeTempDir('rsm-lock-approve-');
+  try {
+    const home = path.join(base, 'home');
+
+    // 1. Backwards-compatibility & isSkillApprovedForDigest helper
+    assert.equal(isSkillApprovedForDigest(null, 'a'.repeat(40)), false);
+    assert.equal(isSkillApprovedForDigest({ approvedDigest: null }, 'a'.repeat(40)), false);
+    assert.equal(isSkillApprovedForDigest({ approvedDigest: 'a'.repeat(40) }, null), false);
+    assert.equal(isSkillApprovedForDigest({ approvedDigest: 'a'.repeat(40) }, 'b'.repeat(40)), false);
+    assert.equal(isSkillApprovedForDigest({ approvedDigest: 'a'.repeat(40) }, 'a'.repeat(40)), true);
+
+    // 2. Invalid skill name -> exit 2; untracked skill (missing lockfile) -> SKILL_NOT_FOUND exit 1 with zero lockfile creation
+    assert.throws(
+      () => approveSkill(home, '../bad'),
+      (err) => err instanceof RsmError && err.code === 'INVALID_SKILL_NAME' && err.exitCode === 2
+    );
+    assert.throws(
+      () => approveSkill(home, 'untracked-skill'),
+      (err) =>
+        err instanceof RsmError &&
+        err.code === 'SKILL_NOT_FOUND' &&
+        err.exitCode === 1 &&
+        /untracked/i.test(err.message)
+    );
+    assert.equal(fs.existsSync(path.join(home, 'skills-lock.json')), false);
+
+    // 3. Install tracked v1 skill with WARN verdict
+    const pkgV1 = makeSkillPackage(base, 'pkg-v1', {
+      name: 'approvable',
+      files: { 'note.txt': 'version 1\n' },
+    });
+    const stagedV1 = stageSource(home, { source: pkgV1 });
+    recordAudit(home, 'approvable', { content: 'VERDICT: WARN\n- SKILL.md:1 minor warning\n' });
+    applySkill(home, 'approvable', { commit: stagedV1.digest });
+
+    // Legacy lockfile missing approval fields reads cleanly with null defaults via listSkills
+    const lockPath = path.join(home, 'skills-lock.json');
+    const legacyLock = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+    delete legacyLock.skills.approvable.approvedDigest;
+    delete legacyLock.skills.approvable.approvedAt;
+    delete legacyLock.skills.approvable.approvedReason;
+    fs.writeFileSync(lockPath, `${JSON.stringify(legacyLock, null, 2)}\n`);
+
+    const listBefore = listSkills(home);
+    assert.equal(listBefore.tracked[0].approved, false);
+    assert.equal(listBefore.tracked[0].approvedDigest, null);
+    assert.equal(listBefore.tracked[0].approvedAt, null);
+    assert.equal(listBefore.tracked[0].approvedReason, null);
+
+    // 4. Approve v1 with reason -> binds exact digest, preserves auditVerdict & .audits/ file bytes
+    const auditAbs = path.join(home, '.audits', `approvable-${stagedV1.digest}.md`);
+    const auditBytesBefore = fs.readFileSync(auditAbs);
+    const activeBytesBefore = fs.readFileSync(path.join(home, 'skills', 'approvable', 'note.txt'));
+
+    const approved = approveSkill(home, 'approvable', { reason: '  Reviewed warning; acceptable  ' });
+    assert.equal(approved.name, 'approvable');
+    assert.equal(approved.approved, true);
+    assert.equal(approved.digest, stagedV1.digest);
+    assert.match(approved.approvedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
+    assert.equal(approved.reason, 'Reviewed warning; acceptable');
+
+    const lockAfterApprove = readLock(home);
+    assert.equal(lockAfterApprove.skills.approvable.auditVerdict, 'WARN');
+    assert.equal(lockAfterApprove.skills.approvable.approvedDigest, stagedV1.digest);
+    assert.equal(lockAfterApprove.skills.approvable.approvedAt, approved.approvedAt);
+    assert.equal(lockAfterApprove.skills.approvable.approvedReason, 'Reviewed warning; acceptable');
+    assert.equal(auditBytesBefore.equals(fs.readFileSync(auditAbs)), true);
+    assert.equal(activeBytesBefore.equals(fs.readFileSync(path.join(home, 'skills', 'approvable', 'note.txt'))), true);
+
+    const listAfter = listSkills(home);
+    assert.equal(listAfter.tracked[0].approved, true);
+    assert.equal(listAfter.tracked[0].approvedDigest, stagedV1.digest);
+    assert.equal(listAfter.tracked[0].approvedAt, approved.approvedAt);
+    assert.equal(listAfter.tracked[0].approvedReason, 'Reviewed warning; acceptable');
+
+    // 5. Clear approval -> resets all 3 fields to null and reports previousApprovedDigest
+    const cleared = approveSkill(home, 'approvable', { clear: true });
+    assert.deepEqual(cleared, {
+      name: 'approvable',
+      approved: false,
+      digest: null,
+      previousApprovedDigest: stagedV1.digest,
+      approvedAt: null,
+      reason: null,
+    });
+    const lockAfterClear = readLock(home);
+    assert.equal(lockAfterClear.skills.approvable.auditVerdict, 'WARN');
+    assert.equal(lockAfterClear.skills.approvable.approvedDigest, null);
+    assert.equal(lockAfterClear.skills.approvable.approvedAt, null);
+    assert.equal(lockAfterClear.skills.approvable.approvedReason, null);
+    assert.equal(listSkills(home).tracked[0].approved, false);
+
+    // 6. 1-byte modification on disk -> SKILL_DRIFT refusal (exit 1) with zero lockfile mutation
+    const notePath = path.join(home, 'skills', 'approvable', 'note.txt');
+    const lockBeforeDrift = fs.readFileSync(lockPath, 'utf8');
+    fs.writeFileSync(notePath, 'version 1!\n');
+    assert.throws(
+      () => approveSkill(home, 'approvable'),
+      (err) => err instanceof RsmError && err.code === 'SKILL_DRIFT' && err.exitCode === 1
+    );
+    assert.equal(fs.readFileSync(lockPath, 'utf8'), lockBeforeDrift);
+
+    // 7. Missing active directory -> SKILL_MISSING refusal (exit 1) with zero lockfile mutation
+    fs.rmSync(path.join(home, 'skills', 'approvable'), { recursive: true, force: true });
+    assert.throws(
+      () => approveSkill(home, 'approvable'),
+      (err) => err instanceof RsmError && err.code === 'SKILL_MISSING' && err.exitCode === 1
+    );
+    assert.equal(fs.readFileSync(lockPath, 'utf8'), lockBeforeDrift);
+
+    // Restore clean v1, approve it, then update via applySkill to v2 -> auto-expires approval!
+    const stagedV1Again = stageSource(home, { source: pkgV1 });
+    applySkill(home, 'approvable', { commit: stagedV1Again.digest });
+    approveSkill(home, 'approvable', { reason: 'v1 ok' });
+    assert.equal(readLock(home).skills.approvable.approvedDigest, stagedV1.digest);
+
+    const pkgV2 = makeSkillPackage(base, 'pkg-v2', {
+      name: 'approvable',
+      files: { 'note.txt': 'version 2\n' },
+    });
+    const stagedV2 = stageSource(home, { source: pkgV2 });
+    recordAudit(home, 'approvable', { content: 'VERDICT: WARN\n- v2 warning\n' });
+    const appliedV2 = applySkill(home, 'approvable', { commit: stagedV2.digest });
+    assert.equal(appliedV2.approvedDigest, null);
+    assert.equal(appliedV2.approvedAt, null);
+    assert.equal(appliedV2.approvedReason, null);
+    assert.equal(listSkills(home).tracked[0].approved, false);
+
+    // Approve v2, then rollbackSkill to v1 -> rolled-back version starts unapproved (even though v1 backup had old approval)!
+    approveSkill(home, 'approvable', { reason: 'v2 ok' });
+    assert.equal(readLock(home).skills.approvable.approvedDigest, stagedV2.digest);
+    const rb = rollbackSkill(home, 'approvable');
+    assert.equal(rb.lockEntry.commit, stagedV1.digest);
+    assert.equal(rb.lockEntry.approvedDigest, null);
+    assert.equal(rb.lockEntry.approvedAt, null);
+    assert.equal(rb.lockEntry.approvedReason, null);
+    assert.equal(listSkills(home).tracked[0].approved, false);
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }

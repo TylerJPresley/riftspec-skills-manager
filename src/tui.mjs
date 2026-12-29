@@ -149,7 +149,7 @@ function styleBadge(badgeText, palette) {
   if (!clean) return '';
   if (/^\[[^\]]+\]$/.test(clean)) {
     const lower = clean.toLowerCase();
-    if (lower.includes('safest') || lower === '[pass]') return palette.green(clean);
+    if (lower.includes('safest') || lower === '[pass]' || lower === '[approved]') return palette.green(clean);
     if (lower.includes('safe')) return palette.cyan(clean);
     if (lower === '[block]' || lower === '[error]') return palette.red(clean);
     if (lower.includes('warn')) return palette.yellow(clean);
@@ -605,6 +605,7 @@ export function createTuiSession({
     allowBack = true,
     backLabel = 'Back',
     footerHint,
+    actionKeys = [],
   } = {}) {
     if (!Array.isArray(items) || items.length === 0) {
       return null;
@@ -691,6 +692,13 @@ export function createTuiSession({
     let scrollOffset = 0;
     let lastBodyHeight = 3;
     const showQuickNumbers = items.length <= 9;
+    const normalizedActionKeys = new Set(
+      Array.isArray(actionKeys)
+        ? actionKeys
+            .filter((k) => typeof k === 'string' && k.length === 1)
+            .map((k) => k.toLowerCase())
+        : []
+    );
 
     const quickPickSegment = showQuickNumbers ? '1-9 Quick pick  ·  ' : '';
     const hint =
@@ -846,6 +854,24 @@ export function createTuiSession({
         }
         if ((key?.name === 'escape' || str === 'q') && allowBack) {
           finish(resolve, null);
+          return;
+        }
+        if (
+          normalizedActionKeys.size > 0 &&
+          !key?.ctrl &&
+          !key?.meta &&
+          typeof str === 'string' &&
+          str.length === 1 &&
+          normalizedActionKeys.has(str.toLowerCase())
+        ) {
+          if (items[selected] && !items[selected].disabled) {
+            finish(resolve, {
+              __tuiAction: true,
+              key: str.toLowerCase(),
+              id: items[selected].id,
+              index: selected,
+            });
+          }
         }
       };
 
@@ -1295,7 +1321,14 @@ export function createTuiSession({
     }
   }
 
-  async function view({ breadcrumb = '', subtitle = '', lines = [], footerHint } = {}) {
+  async function view({
+    breadcrumb = '',
+    subtitle = '',
+    lines = [],
+    footerHint,
+    initialOffset = 0,
+    actionKeys = [],
+  } = {}) {
     const entries = normalizeViewEntries(lines);
 
     if (!fullScreen) {
@@ -1311,9 +1344,19 @@ export function createTuiSession({
     }
 
     ensureKeypressReady();
-    let offset = 0;
+    let offset =
+      Number.isFinite(Number(initialOffset)) && Number(initialOffset) > 0
+        ? Math.floor(Number(initialOffset))
+        : 0;
     let lastBodyHeight = 3;
     let lastWrappedCount = entries.length;
+    const normalizedActionKeys = new Set(
+      Array.isArray(actionKeys)
+        ? actionKeys
+            .filter((k) => typeof k === 'string' && k.length === 1)
+            .map((k) => k.toLowerCase())
+        : []
+    );
     const hint =
       footerHint ?? '↑/↓/PgUp/PgDn Scroll  ·  Enter Continue  ·  Esc/q Back  ·  Ctrl+C Exit';
 
@@ -1419,6 +1462,21 @@ export function createTuiSession({
         }
         if (key?.name === 'escape' || str === 'q') {
           finish(resolve, false);
+          return;
+        }
+        if (
+          normalizedActionKeys.size > 0 &&
+          !key?.ctrl &&
+          !key?.meta &&
+          typeof str === 'string' &&
+          str.length === 1 &&
+          normalizedActionKeys.has(str.toLowerCase())
+        ) {
+          finish(resolve, {
+            __tuiAction: true,
+            key: str.toLowerCase(),
+            offset,
+          });
         }
       };
 
