@@ -554,11 +554,15 @@ export function createTuiSession({
     const extraHeaderRaw = [];
     if (typeof subtitle === 'string' && subtitle.length > 0) {
       for (const l of splitSanitizedLines(subtitle)) {
-        extraHeaderRaw.push(palette.bold(l));
+        for (const wl of wrapLineToWidth(l, maxCols)) {
+          extraHeaderRaw.push(palette.bold(wl));
+        }
       }
     }
     for (const l of splitSanitizedLines(details)) {
-      extraHeaderRaw.push(l);
+      for (const wl of wrapLineToWidth(l, maxCols)) {
+        extraHeaderRaw.push(wl);
+      }
     }
 
     const baseChromeLines = 5; // title, status, top rule, bottom rule, footer
@@ -1082,9 +1086,10 @@ export function createTuiSession({
           ? palette.dim(' [ No ] ')
           : '  [ No ]';
 
+      const wrappedMsg = wrapLineToWidth(cleanMessage, chrome.columns).map((wl) => palette.bold(wl));
       writeFrame({
         headerLines: chrome.headerLines,
-        bodyLines: [palette.bold(cleanMessage), `${yesBtn}  ${noBtn}`],
+        bodyLines: [...wrappedMsg, `${yesBtn}  ${noBtn}`],
         indicatorLine: null,
         bottomRule: chrome.bottomRule,
         footerLine: chrome.footerLine,

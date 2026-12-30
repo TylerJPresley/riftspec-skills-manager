@@ -1324,3 +1324,40 @@ test('tui: view() supports actionKeys + initialOffset clamping and preserves def
     sess.exit();
   }
 });
+
+test('tui: buildChrome and confirm() word-wrap long subtitle, details, and message without ellipsis cutoff', async () => {
+  const tty = makeRawTty(60, 20);
+  const sess = createTuiSession({
+    stdin: tty.stdin,
+    stdout: tty.stdout,
+    env: { TERM: 'xterm-256color', NO_COLOR: '1' },
+    isTTY: true,
+    signalTarget: new EventEmitter(),
+  });
+  sess.enter();
+  try {
+    const p = sess.confirm({
+      breadcrumb: 'Audit › Approve BLOCK',
+      subtitle: 'Confirm approval for beta-block',
+      details: [
+        'Underlying audit verdict is BLOCK. Approval is bound strictly to this verified digest and expires automatically on change.',
+      ],
+      message: 'Approve beta-block despite BLOCK verdict for this exact pinned digest?',
+      defaultYes: false,
+    });
+    tty.stdin.write('n');
+    assert.equal(await p, false);
+
+    const frame = stripAnsi(tty.getFrames()[tty.getFrames().length - 1]);
+    const frameLines = frame.split('\r\n');
+    const innerLines = frameLines.slice(3, -2);
+    assert.doesNotMatch(innerLines.join('\n'), /…/);
+    assert.match(innerLines.join('\n'), /expires automatically\s+on change\./);
+    assert.match(innerLines.join('\n'), /exact\s+pinned digest\?/);
+    for (const line of frameLines) {
+      assert.ok(line.length <= 59, `line exceeded columns-1: ${line}`);
+    }
+  } finally {
+    sess.exit();
+  }
+});
