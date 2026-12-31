@@ -4,6 +4,24 @@
   "description": "Local-first, model-powered Skills Manager (rsm) for vetting, commit-pinning, verifying, updating, and rolling back personal AI agent skills.",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/TylerJPresley/riftspec-skills-manager.git"
+  },
+  "homepage": "https://github.com/TylerJPresley/riftspec-skills-manager#readme",
+  "bugs": {
+    "url": "https://github.com/TylerJPresley/riftspec-skills-manager/issues"
+  },
+  "keywords": [
+    "ai-agents",
+    "agent-skills",
+    "skill-manager",
+    "security",
+    "cli",
+    "tui",
+    "local-first",
+    "riftspec"
+  ],
   "engines": {
     "node": ">=20.0.0"
   },
