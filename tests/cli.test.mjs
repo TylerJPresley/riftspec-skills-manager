@@ -1584,7 +1584,7 @@ test('cli: interactive TUI audit passes timeoutMs=0 (never arbitrarily kills slo
     assert.match(JSON.parse(mHeadless.getStdout()).data.results[0].error.message, /timed out/);
 
     // 2. Interactive TUI blind-one and blind-all pass timeoutMs=0, so the 140ms runner succeeds!
-    const mTui = createRawTtyIo({ RSM_HOME: home, PATH: fakeBin }, { columns: 90, rows: 24 });
+    const mTui = createRawTtyIo({ RSM_HOME: home, PATH: fakeBin }, { columns: 100, rows: 28 });
     const pTui = runCli([], mTui.io);
     let pos = await mTui.waitFor('Add Skills');
     mTui.io.stdin.write('3'); // Manage Skills
@@ -2412,7 +2412,7 @@ test('cli: full-screen Manage Skills › List supports `a` toggle (incl. BLOCK c
     fs.mkdirSync(unmDir, { recursive: true });
     fs.writeFileSync(path.join(unmDir, 'SKILL.md'), '---\nname: d-unmanaged\ndescription: Unmanaged\n---\nClean\n');
 
-    const m = createRawTtyIo({ RSM_HOME: home }, { columns: 92, rows: 22 });
+    const m = createRawTtyIo({ RSM_HOME: home }, { columns: 100, rows: 26 });
     const p = runCli([], m.io);
     let pos = await m.waitFor('Add Skills');
     m.io.stdin.write('3'); // Manage Skills

@@ -1316,8 +1316,8 @@ test('vetter: adaptive split-on-overflow starts full-skill, bisects on HTTP 413 
       const prompt = body.messages[1].content;
       const fileBytes = Buffer.byteLength(prompt, 'utf8');
       httpPayloadSizes.push(fileBytes);
-      // Reject prompts over threshold with HTTP 413 (800-byte limit for small test, 25KB limit for default-floor test)
-      const limit = prompt.includes('Skill: http-default-floor') ? 25_000 : 3_200;
+      // Reject prompts over threshold with HTTP 413 (small-chunk limit for small test, 25KB limit for default-floor test)
+      const limit = prompt.includes('Skill: http-default-floor') ? 25_000 : 3_600;
       if (fileBytes > limit) {
         res.writeHead(413, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'payload_too_large' }));
@@ -1381,7 +1381,7 @@ test('vetter: adaptive split-on-overflow starts full-skill, bisects on HTTP 413 
         'const inp = fs.readFileSync(0, "utf8");',
         `fs.appendFileSync(${JSON.stringify(cliLogFile)}, String(Buffer.byteLength(inp, "utf8")) + "\\n");`,
         'if (inp.includes("Skill: tiny-empty")) { process.stderr.write("tiny fail\\n"); process.exit(0); }',
-        'if (Buffer.byteLength(inp, "utf8") > 3200) { process.exit(0); }',
+        'if (Buffer.byteLength(inp, "utf8") > 3600) { process.exit(0); }',
         'if (inp.includes("BLOCK_MARKER")) { process.stdout.write("VERDICT: BLOCK\\n- Malicious segment\\n"); }',
         'else { process.stdout.write("VERDICT: PASS\\n- Clean segment\\n"); }',
       ].join('\n')
