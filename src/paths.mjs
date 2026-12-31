@@ -38,7 +38,8 @@ export function getLayout(home) {
 }
 
 const SKILL_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
-const DIGEST_RE = /^([0-9a-f]{40}|tree-[0-9a-f]{64})$/;
+export const GIT_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const DIGEST_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64}|tree-[0-9a-f]{64})$/;
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:/;
 const BARE_BACKUP_TS_RE = /^\d{8}T\d{6}Z(?:-\d+)?$/;
 
@@ -57,7 +58,7 @@ export function validateDigest(digest) {
   if (typeof digest !== 'string' || !DIGEST_RE.test(digest)) {
     throw new RsmError(
       'INVALID_DIGEST',
-      `Invalid digest: ${JSON.stringify(digest)} (expected 40-char git SHA or tree-<64-hex>)`,
+      `Invalid digest: ${JSON.stringify(digest)} (expected 40-char SHA-1 or 64-char SHA-256 git SHA, or tree-<64-hex>)`,
       2
     );
   }

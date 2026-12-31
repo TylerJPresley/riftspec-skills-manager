@@ -39,7 +39,7 @@ function makeTempDir(prefix = 'rsm-intake-test-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-function initGitRepo(repoDir, files = {}, { commitMsg = 'initial commit' } = {}) {
+function initGitRepo(repoDir, files = {}, { commitMsg = 'initial commit', objectFormat = null } = {}) {
   fs.mkdirSync(repoDir, { recursive: true });
   const gitEnv = {
     ...process.env,
@@ -57,7 +57,8 @@ function initGitRepo(repoDir, files = {}, { commitMsg = 'initial commit' } = {})
     });
 
   if (!fs.existsSync(path.join(repoDir, '.git'))) {
-    git(['init', '-q']);
+    const initArgs = objectFormat ? ['init', '-q', `--object-format=${objectFormat}`] : ['init', '-q'];
+    git(initArgs);
     git(['config', 'user.name', 'Test Author']);
     git(['config', 'user.email', 'test@example.test']);
   }
@@ -1005,6 +1006,131 @@ test('intake: HTML asset comments avoid false HIGH on prose while catching real 
       ]
     );
     assert.deepEqual(collisions, []);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('paths + intake: supports both 40-char SHA-1 and 64-char SHA-256 Git repositories (HEAD, --ref full/short/branch, checkUpdates, inspectInstalledSkill)', () => {
+  const base = makeTempDir('rsm-sha256-');
+  try {
+    // 1. validateDigest accepts 40-char SHA-1, 64-char SHA-256, and tree-<64-hex>; rejects malformed lengths
+    const sha1Sample = 'a'.repeat(40);
+    const sha256Sample = 'b'.repeat(64);
+    const treeSample = `tree-${'c'.repeat(64)}`;
+    assert.equal(validateDigest(sha1Sample), sha1Sample);
+    assert.equal(validateDigest(sha256Sample), sha256Sample);
+    assert.equal(validateDigest(treeSample), treeSample);
+    for (const bad of ['a'.repeat(39), 'a'.repeat(41), 'b'.repeat(63), 'b'.repeat(65), 'B'.repeat(64)]) {
+      assert.throws(
+        () => validateDigest(bad),
+        (err) => err instanceof RsmError && err.code === 'INVALID_DIGEST' && err.exitCode === 2
+      );
+    }
+
+    // 2. Real git init --object-format=sha256 repository with two commits
+    const home = path.join(base, 'home');
+    const repoDir = path.join(base, 'sha256-repo');
+    const shaV1 = initGitRepo(
+      repoDir,
+      {
+        'SKILL.md': '---\nname: sha256-skill\ndescription: SHA-256 test skill v1\n---\n# v1\n',
+        'notes.txt': 'version one\n',
+      },
+      { commitMsg: 'v1', objectFormat: 'sha256' }
+    );
+    assert.match(shaV1, /^[0-9a-f]{64}$/);
+
+    const shaV2 = initGitRepo(
+      repoDir,
+      {
+        'SKILL.md': '---\nname: sha256-skill\ndescription: SHA-256 test skill v2\n---\n# v2\n',
+        'notes.txt': 'version two\n',
+      },
+      { commitMsg: 'v2' }
+    );
+    assert.match(shaV2, /^[0-9a-f]{64}$/);
+    assert.notEqual(shaV1, shaV2);
+
+    // 3. Stage HEAD (no ref)
+    const stagedHead = stageSource(home, { source: repoDir });
+    assert.equal(stagedHead.sourceType, 'git');
+    assert.equal(stagedHead.digest, shaV2);
+    assert.equal(
+      fs.readFileSync(path.join(home, '.quarantine', 'sha256-skill', 'files', 'notes.txt'), 'utf8'),
+      'version two\n'
+    );
+
+    // 4. Stage explicit 64-char --ref (older commit shaV1)
+    const stagedFullRef = stageSource(home, { source: repoDir, ref: shaV1 });
+    assert.equal(stagedFullRef.digest, shaV1);
+    assert.equal(
+      fs.readFileSync(path.join(home, '.quarantine', 'sha256-skill', 'files', 'notes.txt'), 'utf8'),
+      'version one\n'
+    );
+
+    // 5. Stage explicit short SHA-256 prefix (12 chars)
+    const stagedShortRef = stageSource(home, { source: repoDir, ref: shaV1.slice(0, 12) });
+    assert.equal(stagedShortRef.digest, shaV1);
+
+    // 6. Stage explicit branch name (HEAD branch)
+    const branchName = execFileSync('git', ['-C', repoDir, 'rev-parse', '--abbrev-ref', 'HEAD'], {
+      shell: false,
+      encoding: 'utf8',
+    }).trim();
+    const stagedBranchRef = stageSource(home, { source: repoDir, ref: branchName });
+    assert.equal(stagedBranchRef.digest, shaV2);
+
+    // 7. checkUpdates detects up-to-date and update-available on SHA-256 repo
+    const upToDate = checkUpdates([
+      { name: 'sha256-skill', sourceType: 'git', source: repoDir, commit: shaV2 },
+    ]);
+    assert.equal(upToDate[0].status, 'up-to-date');
+    assert.equal(upToDate[0].latestCommit, shaV2);
+
+    const outdated = checkUpdates([
+      { name: 'sha256-skill', sourceType: 'git', source: repoDir, commit: shaV1 },
+    ]);
+    assert.equal(outdated[0].status, 'update-available');
+    assert.equal(outdated[0].latestCommit, shaV2);
+
+    // 8. inspectInstalledSkill resolves 64-char pinned Git commit as canonical digest when verified OK
+    const installedDir = path.join(home, 'skills', 'sha256-skill');
+    fs.mkdirSync(installedDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(installedDir, 'SKILL.md'),
+      '---\nname: sha256-skill\ndescription: SHA-256 test skill v2\n---\n# v2\n'
+    );
+    fs.writeFileSync(path.join(installedDir, 'notes.txt'), 'version two\n');
+    const tree = computeTreeDigest(installedDir);
+    fs.writeFileSync(
+      path.join(home, 'skills-lock.json'),
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          skills: {
+            'sha256-skill': {
+              name: 'sha256-skill',
+              sourceType: 'git',
+              source: repoDir,
+              subpath: '.',
+              commit: shaV2,
+              installedAt: '2026-01-01T00:00:00.000Z',
+              auditFile: `.audits/sha256-skill-${shaV2}.md`,
+              auditVerdict: 'PASS',
+              overrideReason: null,
+              files: tree.files,
+            },
+          },
+        },
+        null,
+        2
+      )
+    );
+    const snap = inspectInstalledSkill(home, 'sha256-skill');
+    assert.equal(snap.tracked, true);
+    assert.equal(snap.verified, true);
+    assert.equal(snap.digest, shaV2);
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }

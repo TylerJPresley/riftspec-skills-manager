@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import {
+  GIT_SHA_RE,
   RsmError,
   atomicWriteFile,
   auditRelPath,
@@ -22,7 +23,6 @@ import {
 } from './intake.mjs';
 import { appendOverrideReason, readAudit } from './vetter.mjs';
 
-const GIT_SHA_RE = /^[0-9a-f]{40}$/;
 const AUDIT_FILE_REL_RE = /^\.audits\/[^\s/\\\0]+\.md$/;
 const VALID_AUDIT_VERDICTS = new Set(['PASS', 'WARN', 'BLOCK']);
 

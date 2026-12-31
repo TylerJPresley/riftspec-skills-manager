@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -911,6 +912,89 @@ test('lockstore: approveSkill binds/clears digest-bound approval, refuses untrac
     assert.equal(rb.lockEntry.approvedAt, null);
     assert.equal(rb.lockEntry.approvedReason, null);
     assert.equal(listSkills(home).tracked[0].approved, false);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('lockstore: full lifecycle (stage, audit, apply, verify, approve, adopt) works with 64-char SHA-256 Git commits', () => {
+  const base = makeTempDir('rsm-lock-sha256-');
+  try {
+    const home = path.join(base, 'home');
+    const repoDir = path.join(base, 'sha256-repo');
+    fs.mkdirSync(repoDir, { recursive: true });
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test Author',
+      GIT_AUTHOR_EMAIL: 'test@example.test',
+      GIT_COMMITTER_NAME: 'Test Author',
+      GIT_COMMITTER_EMAIL: 'test@example.test',
+      GIT_TERMINAL_PROMPT: '0',
+    };
+    const git = (args) =>
+      execFileSync('git', ['-C', repoDir, ...args], {
+        shell: false,
+        encoding: 'utf8',
+        env: gitEnv,
+      });
+
+    git(['init', '-q', '--object-format=sha256']);
+    git(['config', 'user.name', 'Test Author']);
+    git(['config', 'user.email', 'test@example.test']);
+    fs.writeFileSync(
+      path.join(repoDir, 'SKILL.md'),
+      '---\nname: sha256-applied\ndescription: SHA-256 lockstore skill\n---\n# Clean\n'
+    );
+    git(['add', '-A']);
+    git(['commit', '-q', '-m', 'initial sha256']);
+    const sha256 = git(['rev-parse', 'HEAD']).trim();
+    assert.match(sha256, /^[0-9a-f]{64}$/);
+
+    const staged = stageSource(home, { source: repoDir });
+    assert.equal(staged.digest, sha256);
+    recordAudit(home, 'sha256-applied', { content: 'VERDICT: WARN\n- reviewed\n' });
+    const applied = applySkill(home, 'sha256-applied', { commit: sha256 });
+    assert.equal(applied.commit, sha256);
+    assert.equal(applied.auditFile, `.audits/sha256-applied-${sha256}.md`);
+
+    const verified = verifySkills(home, 'sha256-applied');
+    assert.equal(verified.ok, true);
+    assert.equal(verified.results[0].status, 'OK');
+
+    const approved = approveSkill(home, 'sha256-applied', { reason: 'Verified SHA-256 release' });
+    assert.equal(approved.approved, true);
+    assert.equal(approved.digest, sha256);
+    assert.equal(readLock(home).skills['sha256-applied'].approvedDigest, sha256);
+    assert.equal(listSkills(home).tracked[0].approved, true);
+
+    // Adopt a legacy skill whose pinnedCommit is a 64-char SHA-256 hash
+    const legacyDir = path.join(home, 'skills', 'legacy-sha256');
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(legacyDir, 'SKILL.md'),
+      '---\nname: legacy-sha256\ndescription: Legacy SHA-256 commit\n---\n'
+    );
+    const legacySha256 = 'd'.repeat(64);
+    fs.writeFileSync(
+      path.join(home, 'skills-sources.json'),
+      JSON.stringify(
+        {
+          version: 1,
+          skills: {
+            'legacy-sha256': {
+              repo: 'https://github.com/example/sha256-skills.git',
+              subpath: 'skills/legacy-sha256',
+              pinnedCommit: legacySha256,
+            },
+          },
+        },
+        null,
+        2
+      )
+    );
+    const adoptRes = adoptSkills(home, { names: ['legacy-sha256'] });
+    assert.equal(adoptRes.adopted[0].sourceType, 'git');
+    assert.equal(adoptRes.adopted[0].commit, legacySha256);
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }

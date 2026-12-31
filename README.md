@@ -44,7 +44,7 @@ Run `rsm` in a terminal for first-run runner detection and the guided 4-item men
 ```bash
 rsm stage https://github.com/org/skills-repo --skill my-skill
 rsm vet my-skill
-rsm apply my-skill --commit <40-char-sha>
+rsm apply my-skill --commit <commit-sha>
 
 rsm check
 rsm verify

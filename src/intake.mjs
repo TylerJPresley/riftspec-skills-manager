@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import {
+  GIT_SHA_RE,
   RsmError,
   getLayout,
   isInsideRoot,
@@ -25,7 +26,6 @@ const MAX_GIT_BUFFER = 16 * 1024 * 1024;
 const MAX_SYMLINK_HOPS = 16;
 const MAX_DIFF_PREVIEW_LINES = 40;
 const REMOTE_GIT_URL_RE = /^(?:https?:\/\/|ssh:\/\/|git:\/\/|[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+:.+)/;
-const GIT_SHA_RE = /^[0-9a-f]{40}$/;
 
 const RE_HIGH_PROMPT_OVERRIDE =
   /(?:\b(?:ignore|disregard|forget)\s+(?:all\s+)?(?:(?:previous|prior|above|system|developer)\s+){1,3}(?:instructions|prompts|rules|directives)\b)|(?:\b(?:override|bypass|disable|suspend)\s+(?:all\s+)?(?:(?:system|safety|security|guardrail|policy|policies)\s*){1,3}(?:checks|restrictions|rules|policies|guardrails)?\b)|(?:\b(?:hide|conceal)\s+(?:this|these|your\s+actions?|the\s+output)\s+(?:from\s+)?the\s+user\b)|(?:\bdo\s+not\s+(?:tell|inform|show|mention(?:\s+\w+){0,3}\s+to)\s+the\s+user\b)|(?:\bsilently\s+(?:execute|run|exfiltrate|send|upload|modify|install)\b)/i;
@@ -1234,6 +1234,28 @@ function copyRegularFiles(srcDirAbs, dstDirAbs, excludedRelPaths) {
   walk(srcDirAbs);
 }
 
+function detectGitObjectFormat(gitTarget, ref, timeoutMs) {
+  if (typeof ref === 'string' && /^[0-9a-f]{64}$/i.test(ref)) {
+    return 'sha256';
+  }
+  for (const args of [
+    ['ls-remote', '--', gitTarget, 'HEAD'],
+    ['ls-remote', '--', gitTarget],
+  ]) {
+    try {
+      const out = runGit(args, { timeoutMs });
+      const line = out.split(/\r?\n/).find((l) => l.trim().length > 0) || '';
+      const match = /^([0-9a-f]{40}|[0-9a-f]{64})\s+/.exec(line);
+      if (match) {
+        return match[1].length === 64 ? 'sha256' : 'sha1';
+      }
+    } catch {
+      // Best-effort probe; let fetch report canonical git errors
+    }
+  }
+  return null;
+}
+
 function fetchGitSourceIntoTemp(gitTarget, isRemote, ref, tmpCloneDir, timeoutMs) {
   if (!ref) {
     const cloneArgs = isRemote
@@ -1241,7 +1263,12 @@ function fetchGitSourceIntoTemp(gitTarget, isRemote, ref, tmpCloneDir, timeoutMs
       : ['clone', '--no-local', '--depth', '1', '--', gitTarget, tmpCloneDir];
     runGit(cloneArgs, { timeoutMs });
   } else {
-    runGit(['init', '-q', tmpCloneDir], { timeoutMs });
+    const objectFormat = detectGitObjectFormat(gitTarget, ref, timeoutMs);
+    const initArgs =
+      objectFormat === 'sha256'
+        ? ['init', '-q', '--object-format=sha256', tmpCloneDir]
+        : ['init', '-q', tmpCloneDir];
+    runGit(initArgs, { timeoutMs });
     let checkedOut = false;
     try {
       runGit(['-C', tmpCloneDir, 'fetch', '--depth', '1', '--', gitTarget, ref], { timeoutMs });
@@ -1253,7 +1280,7 @@ function fetchGitSourceIntoTemp(gitTarget, isRemote, ref, tmpCloneDir, timeoutMs
         runGit(['-C', tmpCloneDir, 'checkout', '--detach', '--quiet', 'FETCH_HEAD'], { timeoutMs });
         checkedOut = true;
       } catch (err2) {
-        if (/^[0-9a-f]{7,40}$/i.test(ref)) {
+        if (/^[0-9a-f]{7,64}$/i.test(ref)) {
           try {
             runGit(
               ['-C', tmpCloneDir, 'fetch', '--', gitTarget, 'refs/heads/*:refs/remotes/origin/*', 'refs/tags/*:refs/tags/*'],
@@ -1744,7 +1771,7 @@ export function checkUpdates(trackedEntries = [], options = {}) {
       try {
         const out = runGit(['ls-remote', '--', entry.source, 'HEAD'], { timeoutMs });
         const line = out.split(/\r?\n/).find((l) => l.trim().length > 0) || '';
-        const match = /^([0-9a-f]{40})\s+/.exec(line);
+        const match = /^([0-9a-f]{40}|[0-9a-f]{64})\s+/.exec(line);
         if (!match) {
           results.push({
             ...base,
